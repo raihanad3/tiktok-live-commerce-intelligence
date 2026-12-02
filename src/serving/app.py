@@ -26,7 +26,7 @@ from fastapi import FastAPI, HTTPException, Header, Query, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 # TikTokLive Scraper integration
 try:
@@ -430,6 +430,160 @@ async def continuous_stream_worker():
 
         await asyncio.sleep(random.uniform(2.0, 3.5))
 
+
+def _load_last_harvest_meta():
+    meta_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data", "bronze", "harvest", "metadata_latest.json"))
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+_init_meta = _load_last_harvest_meta()
+batch_scheduler_state = {
+    "enabled": os.getenv("BATCH_SCHEDULE_ENABLED", "true").lower() == "true",
+    "schedule_wib": [t.strip() for t in os.getenv("BATCH_HARVEST_HOURS_WIB", "12:30,19:30").split(",") if t.strip()],
+    "interval_minutes": int(os.getenv("BATCH_INTERVAL_MINUTES", "240")),
+    "duration_sec": int(os.getenv("BATCH_HARVEST_DURATION_SEC", "15")),
+    "last_run_at": _init_meta.get("harvest_time"),
+    "last_run_status": "READY",
+    "last_harvest_events": int(_init_meta.get("total_raw_events", 0)),
+    "last_triggered_minute": "",
+}
+
+
+def get_batch_scheduler_info() -> dict:
+    """Menghitung jadwal eksekusi Batch Harvester berikutnya dalam waktu WIB (UTC+7)."""
+    now_utc = datetime.now(timezone.utc)
+    now_wib = now_utc + timedelta(hours=7)
+    candidates = []
+
+    if batch_scheduler_state["enabled"]:
+        for hhmm in batch_scheduler_state.get("schedule_wib", []):
+            try:
+                hh, mm = map(int, hhmm.split(":"))
+                cand = now_wib.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if cand <= now_wib:
+                    cand += timedelta(days=1)
+                candidates.append(cand)
+            except Exception:
+                pass
+
+        interval_m = batch_scheduler_state.get("interval_minutes", 0)
+        if interval_m > 0:
+            last_str = batch_scheduler_state.get("last_run_at")
+            if last_str:
+                try:
+                    last_dt = datetime.fromisoformat(last_str.replace("Z", "+00:00"))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    cand_int = (last_dt + timedelta(hours=7)) + timedelta(minutes=interval_m)
+                    if cand_int > now_wib:
+                        candidates.append(cand_int)
+                    else:
+                        candidates.append(now_wib + timedelta(minutes=1))
+                except Exception:
+                    candidates.append(now_wib + timedelta(minutes=interval_m))
+            else:
+                candidates.append(now_wib + timedelta(minutes=interval_m))
+
+    next_run_wib = "Nonaktif"
+    if candidates:
+        earliest = min(candidates)
+        prefix = "Hari ini" if earliest.date() == now_wib.date() else "Besok"
+        next_run_wib = f"{prefix} {earliest.strftime('%H:%M')} WIB"
+
+    return {
+        "enabled": batch_scheduler_state["enabled"],
+        "schedule_wib": batch_scheduler_state["schedule_wib"],
+        "interval_minutes": batch_scheduler_state["interval_minutes"],
+        "duration_sec": batch_scheduler_state["duration_sec"],
+        "last_run_at": batch_scheduler_state["last_run_at"],
+        "last_run_status": batch_scheduler_state["last_run_status"],
+        "last_harvest_events": batch_scheduler_state["last_harvest_events"],
+        "next_run_wib": next_run_wib,
+    }
+
+
+async def execute_scheduled_batch_job(trigger_reason: str = "scheduled", usernames: list = None, niche: str = None, duration_sec: int = None, retrain_ml: bool = True):
+    """Menjalankan Batch Harvester + Retraining ML secara aman tanpa tumpang tindih."""
+    global ml_model
+    if batch_scheduler_state["last_run_status"] == "RUNNING":
+        return {"status": "ALREADY_RUNNING"}
+
+    batch_scheduler_state["last_run_status"] = "RUNNING"
+    dur = duration_sec or batch_scheduler_state["duration_sec"]
+    print(f"[BATCH SCHEDULER] Memulai job terjadwal ({trigger_reason}, durasi {dur}s)...")
+
+    try:
+        from ingestion.tiktok_batch_harvester import run_batch_harvest
+        harvest_res = await run_batch_harvest(usernames=usernames, niche_filter=niche, duration_sec=dur)
+        retrained = False
+        if retrain_ml:
+            try:
+                from ml.train_intent_model import train_and_evaluate
+                new_model = train_and_evaluate()
+                ml_model = new_model
+                processor.model = new_model
+                retrained = True
+            except Exception as ml_err:
+                print(f"[BATCH SCHEDULER ML WARN] {ml_err}")
+
+        batch_scheduler_state["last_run_at"] = datetime.now(timezone.utc).isoformat()
+        batch_scheduler_state["last_run_status"] = "SUCCESS"
+        batch_scheduler_state["last_harvest_events"] = int(harvest_res.get("total_raw_events", 0))
+        print(f"[BATCH SCHEDULER] Selesai! Raw events: {batch_scheduler_state['last_harvest_events']} | ML Retrained: {retrained}")
+        return {"status": "SUCCESS", "harvest_result": harvest_res, "ml_model_retrained": retrained}
+    except Exception as e:
+        batch_scheduler_state["last_run_status"] = f"ERROR: {str(e)[:80]}"
+        print(f"[BATCH SCHEDULER ERROR] {e}")
+        return {"status": "ERROR", "detail": str(e)}
+
+
+async def scheduled_batch_worker():
+    """Worker latar belakang yang mengeksekusi Batch Harvester sesuai jadwal WIB & interval (F-02)."""
+    while True:
+        await asyncio.sleep(30)
+        if not batch_scheduler_state["enabled"]:
+            continue
+        if batch_scheduler_state["last_run_status"] == "RUNNING":
+            continue
+
+        now_utc = datetime.now(timezone.utc)
+        now_wib = now_utc + timedelta(hours=7)
+        hhmm_now = now_wib.strftime("%H:%M")
+
+        should_run = False
+        reason = ""
+
+        # 1. Cek jadwal jam WIB tetap (misal 12:30, 19:30 WIB)
+        if hhmm_now in batch_scheduler_state["schedule_wib"] and batch_scheduler_state["last_triggered_minute"] != hhmm_now:
+            batch_scheduler_state["last_triggered_minute"] = hhmm_now
+            should_run = True
+            reason = f"wall_clock_{hhmm_now}_WIB"
+
+        # 2. Cek jadwal interval berkala (misal tiap 240 menit / 4 jam)
+        interval_m = batch_scheduler_state.get("interval_minutes", 0)
+        if not should_run and interval_m > 0:
+            last_str = batch_scheduler_state.get("last_run_at")
+            if last_str:
+                try:
+                    last_dt = datetime.fromisoformat(last_str.replace("Z", "+00:00"))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    if (now_utc - last_dt).total_seconds() >= interval_m * 60:
+                        should_run = True
+                        reason = f"interval_{interval_m}m"
+                except Exception:
+                    pass
+
+        if should_run:
+            asyncio.create_task(execute_scheduled_batch_job(trigger_reason=reason))
+
+
 @app.on_event("startup")
 async def startup_event():
     # Pastikan skema tabel Gold sudah siap
@@ -439,8 +593,9 @@ async def startup_event():
     except Exception as e:
         print(f"[STARTUP WARN] Inisialisasi Gold Tables: {e}")
 
-    # Default startup: sistem dalam kondisi bersih tanpa data palsu
+    # Jalankan stream worker + batch scheduler terjadwal di background
     asyncio.create_task(continuous_stream_worker())
+    asyncio.create_task(scheduled_batch_worker())
 
 @app.on_event("shutdown")
 async def shutdown_event():
@@ -979,6 +1134,7 @@ def get_niche_benchmark(role: str = Header("viewer")):
         "live_vs_niche_delta_pct": delta_pct,
         "niche_benchmark": niche_data,
         "ml_model_stats": ml_stats,
+        "batch_scheduler": get_batch_scheduler_info(),
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -988,6 +1144,47 @@ class BatchHarvestRequest(BaseModel):
     niche: Optional[str] = None
     duration_sec: int = Field(default=15, ge=5, le=120)
     retrain_ml: bool = True
+
+
+class BatchScheduleUpdateRequest(BaseModel):
+    enabled: Optional[bool] = None
+    interval_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
+    schedule_wib: Optional[List[str]] = None
+    duration_sec: Optional[int] = Field(default=None, ge=5, le=120)
+
+
+@app.get("/api/v1/batch/schedule", tags=["Batch Pipeline"])
+def get_batch_schedule(role: str = Header("viewer")):
+    """Melihat konfigurasi dan jadwal eksekusi otomatis Batch Harvester (WIB & Interval)."""
+    verify_access(role, "viewer")
+    return get_batch_scheduler_info()
+
+
+@app.post("/api/v1/batch/schedule", tags=["Batch Pipeline"])
+def update_batch_schedule(
+    req: BatchScheduleUpdateRequest,
+    role: Optional[str] = Header("viewer", alias="role"),
+    x_user_role: Optional[str] = Header(None, alias="X-User-Role"),
+):
+    """Mengubah konfigurasi penjadwalan otomatis Batch Harvester (khusus Admin, F-02 & F-16)."""
+    user_role = x_user_role or role or "viewer"
+    if user_role.lower() != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Akses ditolak: Hanya peran 'admin' yang diizinkan.")
+
+    if req.enabled is not None:
+        batch_scheduler_state["enabled"] = req.enabled
+    if req.interval_minutes is not None:
+        batch_scheduler_state["interval_minutes"] = req.interval_minutes
+    if req.schedule_wib is not None:
+        valid_slots = [s.strip() for s in req.schedule_wib if re.match(r"^\d{2}:\d{2}$", s.strip())]
+        batch_scheduler_state["schedule_wib"] = valid_slots
+    if req.duration_sec is not None:
+        batch_scheduler_state["duration_sec"] = req.duration_sec
+
+    return {
+        "status": "UPDATED",
+        "batch_scheduler": get_batch_scheduler_info(),
+    }
 
 
 @app.post("/api/v1/batch/harvest/run", tags=["Batch Pipeline"])
@@ -1003,28 +1200,11 @@ async def trigger_batch_harvest(
     if user_role.lower() != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Akses ditolak: Hanya peran 'admin' yang diizinkan.")
 
-    from ingestion.tiktok_batch_harvester import run_batch_harvest
-    harvest_res = await run_batch_harvest(
+    return await execute_scheduled_batch_job(
+        trigger_reason="manual_api",
         usernames=req.usernames,
-        niche_filter=req.niche,
+        niche=req.niche,
         duration_sec=req.duration_sec,
+        retrain_ml=req.retrain_ml,
     )
-
-    retrained = False
-    if req.retrain_ml:
-        try:
-            from ml.train_intent_model import train_and_evaluate
-            new_model = train_and_evaluate()
-            global ml_model
-            ml_model = new_model
-            processor.model = new_model
-            retrained = True
-        except Exception as e:
-            print(f"[BATCH RETRAIN WARN] {e}")
-
-    return {
-        "status": "SUCCESS",
-        "harvest_result": harvest_res,
-        "ml_model_retrained": retrained,
-    }
 

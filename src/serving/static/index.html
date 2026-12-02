@@ -387,9 +387,15 @@
             </div>
           </div>
 
-          <div class="pt-2.5 border-t border-slate-800 flex items-center justify-between text-[11px]">
-            <span class="text-slate-400">Training Korpus ML:</span>
-            <span class="text-emerald-400 font-semibold" id="benchMlStats">Memuat model...</span>
+          <div class="pt-2.5 border-t border-slate-800 space-y-1.5 text-[11px]">
+            <div class="flex items-center justify-between">
+              <span class="text-slate-400">Training Korpus ML:</span>
+              <span class="text-emerald-400 font-semibold" id="benchMlStats">Memuat model...</span>
+            </div>
+            <div class="flex items-center justify-between">
+              <span class="text-slate-400">Jadwal Batch Auto:</span>
+              <span class="text-cyan-300 font-medium" id="benchScheduleStats">Memuat jadwal...</span>
+            </div>
           </div>
         </div>
 
@@ -893,6 +899,15 @@
           const totalSamples = ml.total_training_samples || 0;
           const f1 = ml.f1_score ? Number(ml.f1_score).toFixed(2) : '0.80';
           document.getElementById('benchMlStats').innerText = `${totalSamples} data latih (F1: ${f1})`;
+
+          const sched = bJson.batch_scheduler || {};
+          const schedEl = document.getElementById('benchScheduleStats');
+          if (sched.enabled) {
+            const slots = (sched.schedule_wib || []).join(', ');
+            schedEl.innerText = `${slots} WIB | Next: ${sched.next_run_wib || '-'}`;
+          } else {
+            schedEl.innerText = 'Nonaktif (Manual Mode)';
+          }
         }
 
       } catch (err) {

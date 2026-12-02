@@ -306,42 +306,14 @@ async def harvest_single_room(
     return await _run()
 
 
-async def run_batch_harvest(
-    usernames: list[str] = None,
-    niche_filter: str = None,
-    duration_sec: int = 20,
-) -> dict:
-    """
-    Menjalankan panen Batch paralel ke banyak room TikTok Live,
-    menyimpan Bronze JSONL + Silver Parquet + memperbarui korpus training ML.
-    """
-    targets = []
-    if usernames:
-        for u in usernames:
-            clean = u.strip()
-            if clean:
-                niche = niche_filter or detect_store_niche(clean)
-                targets.append((clean, niche))
-    else:
-        for niche_key, accounts in DEFAULT_HARVEST_TARGETS.items():
-            if niche_filter and niche_filter != niche_key:
-                continue
-            for acc in accounts:
-                targets.append((acc, niche_key))
-
-    shared_events = []
-    sem = asyncio.Semaphore(4)
-    tasks = [harvest_single_room(u, n, duration_sec, shared_events, sem) for u, n in targets]
-    room_results = await asyncio.gather(*tasks, return_exceptions=False)
-
-    live_rooms = [r["streamer"] for r in room_results if r.get("is_live")]
+def _persist_harvest_events(shared_events: list, targets_count: int, live_rooms: list, interrupted: bool = False) -> dict:
+    """Menyimpan event hasil panen ke Bronze JSONL, Silver Parquet, CSV terlabel, dan Gold Mart."""
     batch_id = uuid.uuid4().hex[:10]
     silver_rows_saved = 0
     labeled_added = 0
     bronze_file = None
 
     if shared_events:
-        # 1. Simpan Raw Bronze JSONL + Manifest Checksum
         bronze_file = os.path.join(BRONZE_HARVEST_DIR, f"harvest_{batch_id}.jsonl")
         with open(bronze_file, "w", encoding="utf-8") as f:
             for ev in shared_events:
@@ -355,11 +327,11 @@ async def run_batch_harvest(
             "total_raw_events": len(shared_events),
             "checksum": checksum,
             "bronze_file": os.path.basename(bronze_file),
+            "interrupted_graceful_save": interrupted,
         }
         with open(os.path.join(BRONZE_HARVEST_DIR, "metadata_latest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
 
-        # 2. Proses ke Silver Layer Parquet (Deduplikasi + Quality Gate + ML Scoring)
         processor = BronzeToSilverProcessor()
         silver_records = []
         comment_rows_for_ml = []
@@ -381,10 +353,8 @@ async def run_batch_harvest(
             df_silver.to_parquet(silver_path, engine="pyarrow", index=False)
             silver_rows_saved = len(silver_records)
 
-        # 3. Tambah ke Batch Labeled CSV untuk training ML
         labeled_added = append_labeled_comments_batch(comment_rows_for_ml, source_tag="tiktok_live_harvest")
 
-    # Selalu sinkronkan arsip Silver ke CSV terlabel & agregasi Gold Mart
     bootstrapped = bootstrap_labeled_csv_from_silver()
     try:
         from pipeline.silver_to_gold import aggregate_silver_to_gold
@@ -393,15 +363,58 @@ async def run_batch_harvest(
         print(f"[HARVEST GOLD SYNC WARN] {e}")
 
     return {
-        "status": "SUCCESS",
+        "status": "INTERRUPTED_SAVED" if interrupted else "SUCCESS",
         "batch_id": batch_id,
-        "targets_checked": len(targets),
+        "targets_checked": targets_count,
         "live_rooms_found": live_rooms,
         "total_raw_events": len(shared_events),
         "silver_rows_saved": silver_rows_saved,
         "new_labeled_ml_rows": labeled_added + bootstrapped,
         "bronze_file": bronze_file,
     }
+
+
+async def run_batch_harvest(
+    usernames: list[str] = None,
+    niche_filter: str = None,
+    duration_sec: int = 20,
+) -> dict:
+    """
+    Menjalankan panen Batch paralel ke banyak room TikTok Live,
+    menyimpan Bronze JSONL + Silver Parquet + memperbarui korpus training ML.
+    Mendukung graceful save jika dihentikan di tengah jalan (Ctrl+C).
+    """
+    targets = []
+    if usernames:
+        for u in usernames:
+            clean = u.strip()
+            if clean:
+                niche = niche_filter or detect_store_niche(clean)
+                targets.append((clean, niche))
+    else:
+        for niche_key, accounts in DEFAULT_HARVEST_TARGETS.items():
+            if niche_filter and niche_filter != niche_key:
+                continue
+            for acc in accounts:
+                targets.append((acc, niche_key))
+
+    shared_events = []
+    sem = asyncio.Semaphore(4)
+    tasks = [harvest_single_room(u, n, duration_sec, shared_events, sem) for u, n in targets]
+    room_results = []
+    interrupted = False
+
+    try:
+        room_results = await asyncio.gather(*tasks, return_exceptions=False)
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        interrupted = True
+        print("\n[HARVESTER] Dihentikan (Ctrl+C). Menyimpan event yang sudah tertangkap ke disk...")
+
+    live_rooms = [r["streamer"] for r in room_results if isinstance(r, dict) and r.get("is_live")]
+    if not live_rooms and shared_events:
+        live_rooms = sorted(list({ev.get("streamer", "") for ev in shared_events if ev.get("streamer")}))
+
+    return _persist_harvest_events(shared_events, len(targets), live_rooms, interrupted=interrupted)
 
 
 if __name__ == "__main__":
@@ -411,6 +424,9 @@ if __name__ == "__main__":
     parser.add_argument("--duration", type=int, default=20, help="Durasi panen per room dalam detik (default 20)")
     args = parser.parse_args()
 
-    result = asyncio.run(run_batch_harvest(usernames=args.usernames, niche_filter=args.niche, duration_sec=args.duration))
-    print("\n[HARVEST SUMMARY]")
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    try:
+        result = asyncio.run(run_batch_harvest(usernames=args.usernames, niche_filter=args.niche, duration_sec=args.duration))
+        print("\n[HARVEST SUMMARY]")
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    except KeyboardInterrupt:
+        print("\n[HARVESTER] Selesai dengan graceful exit.")

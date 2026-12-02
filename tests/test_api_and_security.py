@@ -102,13 +102,37 @@ def test_hybrid_niche_detection_hash_consistency():
 
 
 def test_niche_benchmark_endpoint():
-    """Menguji endpoint Batch Niche Benchmark dan metadata korpus ML."""
+    """Menguji endpoint Batch Niche Benchmark, jadwal scheduler, dan metadata korpus ML."""
     response = client.get("/api/v1/benchmark/niche", headers={"role": "viewer"})
     assert response.status_code == 200
     data = response.json()
     assert "niche_benchmark" in data
     assert "ml_model_stats" in data
+    assert "batch_scheduler" in data
+    assert "next_run_wib" in data["batch_scheduler"]
     assert "golden_hour_wib" in data["niche_benchmark"]
+
+
+def test_batch_schedule_get_and_admin_update():
+    """Menguji endpoint jadwal Batch (Viewer bisa baca, hanya Admin yang bisa ubah)."""
+    get_res = client.get("/api/v1/batch/schedule", headers={"role": "viewer"})
+    assert get_res.status_code == 200
+    assert "schedule_wib" in get_res.json()
+
+    forbidden_res = client.post(
+        "/api/v1/batch/schedule",
+        json={"interval_minutes": 180},
+        headers={"role": "viewer"}
+    )
+    assert forbidden_res.status_code == 403
+
+    admin_res = client.post(
+        "/api/v1/batch/schedule",
+        json={"interval_minutes": 180, "schedule_wib": ["12:30", "19:30"]},
+        headers={"role": "admin"}
+    )
+    assert admin_res.status_code == 200
+    assert admin_res.json()["batch_scheduler"]["interval_minutes"] == 180
 
 
 def test_batch_harvest_rbac_forbidden_for_viewer():
