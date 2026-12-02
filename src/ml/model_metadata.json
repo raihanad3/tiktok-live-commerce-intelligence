@@ -1,9 +1,9 @@
 {
   "best_model": "exp_3_random_forest",
-  "f1_score": 0.8159,
-  "accuracy": 0.8246,
-  "total_training_samples": 455,
-  "harvested_tiktok_samples": 423,
+  "f1_score": 0.761,
+  "accuracy": 0.7769,
+  "total_training_samples": 484,
+  "harvested_tiktok_samples": 452,
   "baseline_samples": 32,
-  "trained_at": "2026-12-02T03:41:25.472090+00:00"
+  "trained_at": "2026-12-02T03:55:35.122015+00:00"
 }

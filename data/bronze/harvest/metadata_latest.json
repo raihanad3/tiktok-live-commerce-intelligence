@@ -1,12 +1,12 @@
 {
-  "batch_id": "d135096385",
-  "harvest_time": "2026-12-02T03:40:25.812119+00:00",
+  "batch_id": "71415e309c",
+  "harvest_time": "2026-12-02T03:55:02.999361+00:00",
   "live_rooms": [
     "@somethincofficial",
     "@wardahofficial",
     "@scarlett_whitening"
   ],
-  "total_raw_events": 37,
-  "checksum": "5783bebf0b6454c20b75c1c01813b57b",
-  "bronze_file": "harvest_d135096385.jsonl"
+  "total_raw_events": 12,
+  "checksum": "97571ffca685a93ba954d2a7eee13e88",
+  "bronze_file": "harvest_71415e309c.jsonl"
 }

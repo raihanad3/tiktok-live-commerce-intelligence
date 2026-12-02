@@ -52,9 +52,22 @@ def main():
         print("[INFO] Data harvester masih sedikit (< 12). Jalankan tiktok_batch_harvester.py terlebih dahulu.")
         return
 
+    # Pastikan stratify tidak gagal jika ada kelas langka (mis. hanya 1 sampel) di korpus harvest
+    label_counts = df_harv["label"].value_counts()
+    rare_labels = label_counts[label_counts < 2].index
+    df_harv_strat = df_harv[~df_harv["label"].isin(rare_labels)]
+    df_harv_rare = df_harv[df_harv["label"].isin(rare_labels)]
+
     X_h_train, X_real_test, y_h_train, y_real_test = train_test_split(
-        df_harv["text"], df_harv["label"], test_size=0.25, random_state=42, stratify=df_harv["label"]
+        df_harv_strat["text"],
+        df_harv_strat["label"],
+        test_size=0.25,
+        random_state=42,
+        stratify=df_harv_strat["label"] if df_harv_strat["label"].nunique() > 1 else None,
     )
+    if not df_harv_rare.empty:
+        X_h_train = pd.concat([X_h_train, df_harv_rare["text"]], ignore_index=True)
+        y_h_train = pd.concat([y_h_train, df_harv_rare["label"]], ignore_index=True)
 
     print(f"\n[UJI APPLE-TO-APPLE pada {len(X_real_test)} Komentar TikTok Nyata]")
     print("1) SEBELUM HARVESTER (Train hanya 32 kalimat baseline):")
