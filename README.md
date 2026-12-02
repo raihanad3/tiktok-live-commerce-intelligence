@@ -91,6 +91,13 @@ pip install -r requirements.txt
 
 ## 4. Panduan Eksekusi Pipeline End-to-End
 
+### Cara Instan (1-Click Windows Demo Runner):
+Jalankan seluruh pipeline end-to-end (Batch Ingestion, Multi-Room TikTok Live Batch Harvester, Medallion Demo, Perbandingan Akurasi ML, Gold Marts, Unit Tests, serta Live Dashboard UI) dalam satu klik atau satu perintah:
+```powershell
+.\run_all.bat
+```
+*(Gunakan `.\run_all.bat --no-server` jika hanya ingin menjalankan verifikasi pipeline dan unit test tanpa menyalakan web server).*
+
 ### Langkah 3: Ingest Data Batch Katalog Produk (F-02)
 Muat data katalog toko ke Bronze Layer secara *idempotent*:
 ```bash
