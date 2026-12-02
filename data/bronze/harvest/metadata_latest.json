@@ -1,13 +1,14 @@
 {
-  "batch_id": "e1fe1dec49",
-  "harvest_time": "2026-12-02T06:17:47.696426+00:00",
+  "batch_id": "0d32f5a43b",
+  "harvest_time": "2026-12-02T06:34:23.309755+00:00",
   "live_rooms": [
     "@somethincofficial",
     "@wardahofficial",
-    "@scarlett_whitening"
+    "@scarlett_whitening",
+    "@skintific_id"
   ],
-  "total_raw_events": 38,
-  "checksum": "6acdfdeac0ff2a9bcc8c7d2740abb9e8",
-  "bronze_file": "harvest_e1fe1dec49.jsonl",
+  "total_raw_events": 48,
+  "checksum": "140100817885a83892195ac4dbc451b5",
+  "bronze_file": "harvest_0d32f5a43b.jsonl",
   "interrupted_graceful_save": false
 }

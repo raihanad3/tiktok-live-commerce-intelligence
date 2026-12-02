@@ -123,7 +123,7 @@ def train_and_evaluate(experiment_name="Baseline_LogisticRegression"):
         ]),
         "exp_3_random_forest": Pipeline([
             ("tfidf", TfidfVectorizer(ngram_range=(1, 2))),
-            ("clf", RandomForestClassifier(n_estimators=80, random_state=42, class_weight="balanced"))
+            ("clf", RandomForestClassifier(n_estimators=40, n_jobs=-1, random_state=42, class_weight="balanced"))
         ])
     }
 

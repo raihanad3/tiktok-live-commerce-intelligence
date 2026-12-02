@@ -1,9 +1,9 @@
 {
-  "best_model": "exp_3_random_forest",
-  "f1_score": 0.7792,
-  "accuracy": 0.7923,
-  "total_training_samples": 518,
-  "harvested_tiktok_samples": 486,
+  "best_model": "exp_1_logistic_regression",
+  "f1_score": 0.8015,
+  "accuracy": 0.8082,
+  "total_training_samples": 582,
+  "harvested_tiktok_samples": 550,
   "baseline_samples": 32,
-  "trained_at": "2026-12-02T06:18:20.472215+00:00"
+  "trained_at": "2026-12-02T06:34:28.740448+00:00"
 }

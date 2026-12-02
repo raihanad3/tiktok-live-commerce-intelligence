@@ -44,11 +44,9 @@ os.makedirs(os.path.dirname(BATCH_LABELED_CSV), exist_ok=True)
 DEFAULT_HARVEST_TARGETS = {
     "skincare": [
         "@somethincofficial",
-        "@skintificofficial",
         "@wardahofficial",
-        "@originoteofficial",
-        "@glad2glowofficial",
         "@scarlett_whitening",
+        "@skintific_id",
     ],
     "shoes": [
         "@aerostreet",
