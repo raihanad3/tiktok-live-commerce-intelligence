@@ -87,11 +87,14 @@ def run_live_tiktok_stream(username: str, producer: KafkaProducer):
             }
         )
         if producer:
-            producer.send(TOPIC_RAW, key=clean_username, value=payload)
+            part_key = str(getattr(event.user, "user_id", clean_username))
+            producer.send(TOPIC_RAW, key=part_key, value=payload)
         print(f"[KOMENTAR] [{event.user.nickname}]: {event.comment}")
 
     @client.on(GiftEvent)
     async def on_gift(event: GiftEvent):
+        if getattr(event, "streaking", False):
+            return
         payload = build_event_payload(
             event_type="gift",
             session_id=session_id,
@@ -107,7 +110,8 @@ def run_live_tiktok_stream(username: str, producer: KafkaProducer):
             }
         )
         if producer:
-            producer.send(TOPIC_RAW, key=clean_username, value=payload)
+            part_key = str(getattr(event.user, "user_id", clean_username))
+            producer.send(TOPIC_RAW, key=part_key, value=payload)
         print(f"[GIFT] 🎁 {event.user.nickname} kirim {event.gift.name} ({event.gift.diamond_count} koin)")
 
     try:

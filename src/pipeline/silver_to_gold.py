@@ -33,12 +33,25 @@ GOLD_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data", "gold")
 SQLITE_DB_PATH = os.path.join(GOLD_DIR, "tikpulse_gold.db")
 os.makedirs(GOLD_DIR, exist_ok=True)
 
+import time
+
 IS_POSTGRES_AVAILABLE = None
+_POSTGRES_LAST_CHECK = 0.0
+
+
+def _open_sqlite_conn():
+    conn = sqlite3.connect(SQLITE_DB_PATH, timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
+
 
 def get_db_connection():
-    """Mencoba koneksi PostgreSQL, jika offline beralih cepat ke SQLite ACID storage (dicache agar bebas latensi)."""
-    global IS_POSTGRES_AVAILABLE
-    if IS_POSTGRES_AVAILABLE is None:
+    """Mencoba koneksi PostgreSQL dengan retry berkala tiap 30s; fallback ke SQLite WAL storage."""
+    global IS_POSTGRES_AVAILABLE, _POSTGRES_LAST_CHECK
+    now = time.time()
+    should_try_pg = (IS_POSTGRES_AVAILABLE is None) or IS_POSTGRES_AVAILABLE or (now - _POSTGRES_LAST_CHECK >= 30.0)
+    if should_try_pg:
+        _POSTGRES_LAST_CHECK = now
         try:
             import psycopg2
             conn = psycopg2.connect(
@@ -53,27 +66,8 @@ def get_db_connection():
             return conn, "POSTGRES"
         except Exception:
             IS_POSTGRES_AVAILABLE = False
-            conn = sqlite3.connect(SQLITE_DB_PATH)
-            return conn, "SQLITE"
-    elif IS_POSTGRES_AVAILABLE:
-        try:
-            import psycopg2
-            conn = psycopg2.connect(
-                host=POSTGRES_HOST,
-                port=POSTGRES_PORT,
-                dbname=POSTGRES_DB,
-                user=POSTGRES_USER,
-                password=POSTGRES_PASS,
-                connect_timeout=1
-            )
-            return conn, "POSTGRES"
-        except Exception:
-            IS_POSTGRES_AVAILABLE = False
-            conn = sqlite3.connect(SQLITE_DB_PATH)
-            return conn, "SQLITE"
-    else:
-        conn = sqlite3.connect(SQLITE_DB_PATH)
-        return conn, "SQLITE"
+            return _open_sqlite_conn(), "SQLITE"
+    return _open_sqlite_conn(), "SQLITE"
 
 def init_gold_tables(conn, db_type="SQLITE"):
     """Inisialisasi skema tabel analitik Gold Mart dengan session-scoped keys."""
@@ -129,6 +123,18 @@ def init_gold_tables(conn, db_type="SQLITE"):
                 top_keywords TEXT,
                 top_complaints TEXT,
                 last_updated TIMESTAMP WITH TIME ZONE
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ml_predictions (
+                event_id VARCHAR(100) PRIMARY KEY,
+                session_id VARCHAR(100),
+                streamer VARCHAR(100),
+                comment_text TEXT,
+                predicted_intent VARCHAR(50),
+                confidence_score DOUBLE PRECISION,
+                extracted_etalase INT,
+                event_time TIMESTAMP WITH TIME ZONE
             );
         """)
     else:
@@ -194,12 +200,24 @@ def init_gold_tables(conn, db_type="SQLITE"):
                 last_updated TEXT
             );
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ml_predictions (
+                event_id TEXT PRIMARY KEY,
+                session_id TEXT,
+                streamer TEXT,
+                comment_text TEXT,
+                predicted_intent TEXT,
+                confidence_score REAL,
+                extracted_etalase INTEGER,
+                event_time TEXT
+            );
+        """)
 
     conn.commit()
 
 def aggregate_silver_to_gold():
-    """Membaca file Parquet Silver dan mengupdate Marts di Database dengan isolasi ketat per sesi."""
-    parquet_files = glob.glob(os.path.join(SILVER_DIR, "*.parquet"))
+    """Membaca file Parquet Silver (termasuk partisi bersarang) dan mengupdate Marts di Database."""
+    parquet_files = glob.glob(os.path.join(SILVER_DIR, "**", "*.parquet"), recursive=True)
     if not parquet_files:
         return
 
@@ -407,6 +425,26 @@ def aggregate_silver_to_gold():
                         top_complaints = excluded.top_complaints,
                         last_updated = excluded.last_updated;
                 """, (niche_key, tot_c, tot_sess, buy_rate, quest_rate, comp_rate, golden_hour, top_kws_json, top_comp_json, now_str))
+
+    # 5. Populate ml_predictions log (F-12) dari komentar terbaru (dibatasi 500 terbaru agar ringan)
+    df_preds = df_comments_all.tail(500) if not df_comments_all.empty else pd.DataFrame()
+    for _, prow in df_preds.iterrows():
+        eid = str(prow.get("event_id") or "")
+        if not eid:
+            continue
+        et_val = int(prow["extracted_etalase"]) if pd.notna(prow.get("extracted_etalase")) else None
+        conf_val = float(prow["ml_confidence_score"]) if pd.notna(prow.get("ml_confidence_score")) else 0.0
+        if db_type == "POSTGRES":
+            cur.execute("""
+                INSERT INTO ml_predictions (event_id, session_id, streamer, comment_text, predicted_intent, confidence_score, extracted_etalase, event_time)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (event_id) DO NOTHING;
+            """, (eid, prow.get("session_id"), prow.get("streamer"), prow.get("comment_text"), prow.get("ml_intent"), conf_val, et_val, prow.get("event_time")))
+        else:
+            cur.execute("""
+                INSERT OR IGNORE INTO ml_predictions (event_id, session_id, streamer, comment_text, predicted_intent, confidence_score, extracted_etalase, event_time)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """, (eid, prow.get("session_id"), prow.get("streamer"), prow.get("comment_text"), prow.get("ml_intent"), conf_val, et_val, prow.get("event_time")))
 
     conn.commit()
     conn.close()

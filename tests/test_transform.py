@@ -75,3 +75,53 @@ def test_deduplication(processor):
     second_res = processor.process_single_event(event)
     assert second_res is None
     assert processor.quality_report["duplicates_skipped"] == 1
+
+
+def test_extract_etalase_avoids_quantity_or_price_false_positives(processor):
+    """Pastikan angka kuantitas/harga setelah 'co'/'no' tidak salah dikira nomor etalase."""
+    assert processor.extract_etalase_number("Mau co 2 pcs ya kak") is None
+    assert processor.extract_etalase_number("co 100k dong min") is None
+    assert processor.extract_etalase_number("co no 3 ya kak") == 3
+
+
+def test_quality_gate_rejects_negative_gift_and_writes_local_dlq(tmp_path):
+    """Event gift negatif ditolak Quality Gate dan disimpan ke file DLQ lokal."""
+    dlq_file = tmp_path / "dlq.jsonl"
+    proc = BronzeToSilverProcessor(dlq_file_path=str(dlq_file))
+    bad_gift = {
+        "event_id": "evt_bad_gift_1",
+        "event_type": "gift",
+        "data": {"diamond_count": -5, "repeat_count": 1},
+    }
+    res = proc.process_single_event(bad_gift)
+    assert res is None
+    assert proc.quality_report["failed_quarantine"] == 1
+    assert dlq_file.exists()
+    assert "NEGATIVE_GIFT_VALUE" in dlq_file.read_text(encoding="utf-8")
+
+
+def test_persistent_dedup_survives_restart(tmp_path):
+    """Deduplikasi persisten berbasis SQLite tetap menolak duplikat setelah restart worker."""
+    db_file = tmp_path / "dedup.db"
+    proc1 = BronzeToSilverProcessor(dedup_db_path=str(db_file))
+    ev = {"event_id": "evt_persist_001", "event_type": "comment", "data": {"comment_text": "Halo"}}
+    assert proc1.process_single_event(ev) is not None
+
+    proc2 = BronzeToSilverProcessor(dedup_db_path=str(db_file))
+    assert proc2.process_single_event(ev) is None
+    assert proc2.quality_report["duplicates_skipped"] == 1
+
+
+def test_unknown_etalase_does_not_fabricate_price(processor):
+    """Etalase di luar katalog tidak boleh diberi harga karangan Rp 75.000."""
+    ev = {
+        "event_id": "evt_unknown_eta_99",
+        "streamer": "@aerostreet",
+        "event_type": "comment",
+        "data": {"comment_text": "Spill no 99 kak"},
+    }
+    res = processor.process_single_event(ev)
+    assert res is not None
+    assert res["extracted_etalase"] == 99
+    assert res["matched_price_idr"] is None
+

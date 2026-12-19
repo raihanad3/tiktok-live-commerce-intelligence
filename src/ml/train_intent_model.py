@@ -97,7 +97,7 @@ def get_training_dataset():
     df = df.drop_duplicates(subset=["_norm"]).drop(columns=["_norm"]).reset_index(drop=True)
     return df
 
-def train_and_evaluate(experiment_name="Baseline_LogisticRegression"):
+def train_and_evaluate(experiment_name="Baseline_LogisticRegression", promote_only_if_better: bool = True):
     """
     Melatih model dengan MLflow tracking untuk membandingkan 3 eksperimen (F-11)
     menggunakan kombinasi dataset kurasi + data Batch Harvester TikTok.
@@ -174,6 +174,23 @@ def train_and_evaluate(experiment_name="Baseline_LogisticRegression"):
             best_acc = acc
             best_pipeline = pipeline
             best_name = exp_id
+
+    # Champion-vs-Challenger Gate: Jangan menimpa model produksi jika F1-score justru turun
+    prev_f1 = None
+    if promote_only_if_better and os.path.exists(MODEL_ARTIFACT_PATH) and os.path.exists(MODEL_META_PATH):
+        try:
+            with open(MODEL_META_PATH, "r", encoding="utf-8") as mf:
+                prev_meta = json.load(mf)
+            prev_f1 = float(prev_meta.get("f1_score", 0.0))
+        except Exception:
+            prev_f1 = None
+
+    if prev_f1 is not None and round(float(best_f1), 4) < prev_f1:
+        print(
+            f"\n[CHAMPION GATE] Challenger '{best_name}' (F1: {best_f1:.4f}) lebih rendah dari Champion aktif (F1: {prev_f1:.4f}). "
+            f"Artefak produksi dipertahankan."
+        )
+        return joblib.load(MODEL_ARTIFACT_PATH)
 
     # Simpan model terbaik ke disk sebagai artefak produksi + metadata training
     joblib.dump(best_pipeline, MODEL_ARTIFACT_PATH)

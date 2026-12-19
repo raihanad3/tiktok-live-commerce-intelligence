@@ -13,7 +13,7 @@ from pipeline.silver_to_gold import get_db_connection, SILVER_DIR
 
 
 def main():
-    parquet_files = glob.glob(os.path.join(SILVER_DIR, "*.parquet"))
+    parquet_files = glob.glob(os.path.join(SILVER_DIR, "**", "*.parquet"), recursive=True)
     total_silver_rows = 0
     for f in parquet_files:
         try:

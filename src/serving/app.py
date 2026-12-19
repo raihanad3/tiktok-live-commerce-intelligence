@@ -16,6 +16,7 @@ import sys
 import json
 import time
 import uuid
+import hashlib
 import random
 import re
 import asyncio
@@ -23,7 +24,7 @@ import joblib
 import sqlite3
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Header, Query, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
@@ -58,17 +59,19 @@ def serve_dashboard():
         return FileResponse(STATIC_HTML_PATH)
     return {"message": "TikPulse API is running. Visit /docs for Swagger UI."}
 
-# Konfigurasi Database
+# Konfigurasi Database & Keamanan
 POSTGRES_HOST = os.getenv("POSTGRES_HOST", "localhost")
 POSTGRES_PORT = os.getenv("POSTGRES_PORT", "5432")
 POSTGRES_DB = os.getenv("POSTGRES_DB", "tikpulse")
 POSTGRES_USER = os.getenv("POSTGRES_USER", "tikpulse_admin")
-POSTGRES_PASS = os.getenv("POSTGRES_PASSWORD", "tikpulse_secure_password_2026")
+POSTGRES_PASS = os.getenv("POSTGRES_PASSWORD", "")
+ADMIN_API_KEY = os.getenv("TIKPULSE_ADMIN_API_KEY", "")
 SQLITE_DB_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "data", "gold", "tikpulse_gold.db")
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "ml", "model_intent.joblib")
 
-# Inisialisasi Processor & Model
-processor = BronzeToSilverProcessor()
+# Inisialisasi Processor & Model (gunakan bounded dedup store)
+from pipeline.bronze_to_silver import DEFAULT_DEDUP_DB_PATH
+processor = BronzeToSilverProcessor(dedup_db_path=DEFAULT_DEDUP_DB_PATH)
 ml_model = processor.model
 
 # Global State untuk Continuous Streaming & Live Scraping
@@ -81,8 +84,21 @@ stream_mode = "OFFLINE"             # "REALTIME_TIKTOK_LIVE" | "OFFLINE" | "SIMU
 is_real_live_connected = False
 tiktok_client_instance = None
 recent_comments_buffer = []
+_pending_silver_events = []
+_last_silver_flush = time.time()
+_boot_utc = datetime.now(timezone.utc)
+_api_requests_total = 0
 
 IS_POSTGRES_AVAILABLE = None
+_POSTGRES_LAST_CHECK = 0.0
+
+
+def _open_sqlite_dict_conn():
+    conn = sqlite3.connect(SQLITE_DB_PATH, timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.row_factory = sqlite3.Row
+    return conn
+
 
 class DatabaseContext:
     def __init__(self):
@@ -90,8 +106,14 @@ class DatabaseContext:
         self.db_type = "SQLITE"
 
     def __enter__(self):
-        global IS_POSTGRES_AVAILABLE
-        if IS_POSTGRES_AVAILABLE is None:
+        global IS_POSTGRES_AVAILABLE, _POSTGRES_LAST_CHECK
+        now = time.time()
+        should_try_pg = (
+            bool(POSTGRES_PASS)
+            and ((IS_POSTGRES_AVAILABLE is None) or IS_POSTGRES_AVAILABLE or (now - _POSTGRES_LAST_CHECK >= 30.0))
+        )
+        if should_try_pg:
+            _POSTGRES_LAST_CHECK = now
             try:
                 import psycopg2
                 from psycopg2.extras import RealDictCursor
@@ -108,31 +130,10 @@ class DatabaseContext:
                 IS_POSTGRES_AVAILABLE = True
             except Exception:
                 IS_POSTGRES_AVAILABLE = False
-                self.conn = sqlite3.connect(SQLITE_DB_PATH)
-                self.conn.row_factory = sqlite3.Row
-                self.db_type = "SQLITE"
-        elif IS_POSTGRES_AVAILABLE:
-            try:
-                import psycopg2
-                from psycopg2.extras import RealDictCursor
-                self.conn = psycopg2.connect(
-                    host=POSTGRES_HOST,
-                    port=POSTGRES_PORT,
-                    dbname=POSTGRES_DB,
-                    user=POSTGRES_USER,
-                    password=POSTGRES_PASS,
-                    cursor_factory=RealDictCursor,
-                    connect_timeout=1
-                )
-                self.db_type = "POSTGRES"
-            except Exception:
-                IS_POSTGRES_AVAILABLE = False
-                self.conn = sqlite3.connect(SQLITE_DB_PATH)
-                self.conn.row_factory = sqlite3.Row
+                self.conn = _open_sqlite_dict_conn()
                 self.db_type = "SQLITE"
         else:
-            self.conn = sqlite3.connect(SQLITE_DB_PATH)
-            self.conn.row_factory = sqlite3.Row
+            self.conn = _open_sqlite_dict_conn()
             self.db_type = "SQLITE"
         return self
 
@@ -150,22 +151,57 @@ class DatabaseContext:
 def verify_access(
     x_user_role: Optional[str] = Header(None, alias="X-User-Role"),
     role_header: Optional[str] = Header(None, alias="role"),
-    required_role: str = "viewer"
+    required_role: str = "viewer",
+    x_api_key: Optional[str] = None,
 ):
+    global _api_requests_total
+    _api_requests_total += 1
     role = x_user_role or role_header or "viewer"
     if not role:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Header peran wajib disertakan.")
-    if required_role == "admin" and role.lower() != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Akses ditolak: Hanya peran 'admin' yang diizinkan.")
+    if required_role == "admin":
+        if role.lower() != "admin":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Akses ditolak: Hanya peran 'admin' yang diizinkan.")
+        if ADMIN_API_KEY and x_api_key != ADMIN_API_KEY:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="API Key admin tidak valid.")
     return role.lower()
 
 SAMPLE_BUYERS = ["Anisa_Style", "Kevin_Sneaker", "Citra_Dewi", "Rian_Fashion", "Bambang_Keren", "Siti_Bandung", "Dedi_Distro", "Maya_Kurnia", "Fajar_Surabaya", "Jessica_99"]
 
 last_aggregate_time = 0
 
+
+def _flush_pending_silver_events(force: bool = False) -> None:
+    """Menulis batch Silver Parquet terpartisi tanpa truncating (.tail(300)) dan tanpa O(N^2) rewrite."""
+    global _pending_silver_events, _last_silver_flush, active_streamer, active_session_id
+    now_t = time.time()
+    if not _pending_silver_events:
+        return
+    if not force and len(_pending_silver_events) < 10 and (now_t - _last_silver_flush) < 2.0:
+        return
+
+    batch = list(_pending_silver_events)
+    _pending_silver_events.clear()
+    _last_silver_flush = now_t
+
+    clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", active_streamer.replace("@", "")).strip(".") or "unknown"
+    now_utc = datetime.now(timezone.utc)
+    part_dir = os.path.join(
+        SILVER_OUTPUT_DIR,
+        f"year={now_utc.strftime('%Y')}",
+        f"month={now_utc.strftime('%m')}",
+        f"day={now_utc.strftime('%d')}",
+        f"hour={now_utc.strftime('%H')}",
+    )
+    os.makedirs(part_dir, exist_ok=True)
+    parquet_filename = f"silver_{clean_name}_{active_session_id}_{int(now_t * 1000)}.parquet"
+    parquet_path = os.path.join(part_dir, parquet_filename)
+    pd.DataFrame(batch).to_parquet(parquet_path, engine="pyarrow", index=False)
+
+
 def ingest_and_process_event(raw_event: dict):
-    """Memproses raw event lewat pipeline Bronze -> Silver -> Gold dan update buffer."""
-    global recent_comments_buffer, active_streamer, active_session_id, last_aggregate_time
+    """Memproses raw event lewat pipeline Bronze -> Silver -> Gold secara aman tanpa kehilangan riwayat."""
+    global recent_comments_buffer, _pending_silver_events, last_aggregate_time
     try:
         processed = processor.process_single_event(raw_event)
         if processed:
@@ -173,23 +209,13 @@ def ingest_and_process_event(raw_event: dict):
             if len(recent_comments_buffer) > 40:
                 recent_comments_buffer.pop()
 
-            clean_name = active_streamer.replace("@", "").replace("/", "").replace("\\", "")
-            parquet_filename = f"silver_{clean_name}_{active_session_id}.parquet"
-            parquet_path = os.path.join(SILVER_OUTPUT_DIR, parquet_filename)
-            df_rec = pd.DataFrame([processed])
-            if os.path.exists(parquet_path):
-                try:
-                    df_old = pd.read_parquet(parquet_path)
-                    df_combined = pd.concat([df_old, df_rec], ignore_index=True)
-                    df_combined.tail(300).to_parquet(parquet_path, engine="pyarrow", index=False)
-                except Exception:
-                    df_rec.to_parquet(parquet_path, engine="pyarrow", index=False)
-            else:
-                df_rec.to_parquet(parquet_path, engine="pyarrow", index=False)
+            _pending_silver_events.append(processed)
+            _flush_pending_silver_events(force=False)
 
             now_t = time.time()
-            if now_t - last_aggregate_time > 1.2:
+            if now_t - last_aggregate_time > 3.0:
                 last_aggregate_time = now_t
+                _flush_pending_silver_events(force=True)
                 aggregate_silver_to_gold()
             return processed
     except Exception as e:
@@ -227,12 +253,21 @@ async def try_connect_tiktok_live(username: str) -> bool:
                     user_nick = getattr(event.user, "nickname", None) or getattr(event.user, "unique_id", "TikTok_User")
                     user_id = str(getattr(event.user, "id", None) or getattr(event.user, "user_id", user_id))
 
+                ev_id = str(getattr(event, "id", "") or "")
+                if not ev_id:
+                    ev_id = "evt_" + hashlib.sha256(f"{active_session_id}|comment|{user_id}|{comm_text}".encode("utf-8")).hexdigest()[:12]
+                ev_time_ms = getattr(event, "create_time", None)
+                ev_time_iso = (
+                    datetime.fromtimestamp(ev_time_ms / 1000.0, tz=timezone.utc).isoformat()
+                    if isinstance(ev_time_ms, (int, float)) and ev_time_ms > 0
+                    else datetime.now(timezone.utc).isoformat()
+                )
                 raw = {
-                    "event_id": f"evt_{uuid.uuid4().hex[:10]}",
+                    "event_id": ev_id,
                     "session_id": active_session_id,
                     "streamer": active_streamer,
                     "event_type": "comment",
-                    "event_time": datetime.now(timezone.utc).isoformat(),
+                    "event_time": ev_time_iso,
                     "data": {
                         "user_id": user_id,
                         "nickname": user_nick,
@@ -263,8 +298,12 @@ async def try_connect_tiktok_live(username: str) -> bool:
                     user_nick = getattr(event.user, "nickname", None) or getattr(event.user, "unique_id", "Sultan_Live")
                     user_id = str(getattr(event.user, "id", None) or getattr(event.user, "user_id", user_id))
 
+                rep_cnt = getattr(event, "repeat_count", 1)
+                ev_id = str(getattr(event, "id", "") or "")
+                if not ev_id:
+                    ev_id = "evt_" + hashlib.sha256(f"{active_session_id}|gift|{user_id}|{gift_name}|{rep_cnt}".encode("utf-8")).hexdigest()[:12]
                 raw = {
-                    "event_id": f"evt_{uuid.uuid4().hex[:10]}",
+                    "event_id": ev_id,
                     "session_id": active_session_id,
                     "streamer": active_streamer,
                     "event_type": "gift",
@@ -274,7 +313,7 @@ async def try_connect_tiktok_live(username: str) -> bool:
                         "nickname": user_nick,
                         "gift_name": gift_name,
                         "diamond_count": diamonds,
-                        "repeat_count": getattr(event, "repeat_count", 1)
+                        "repeat_count": rep_cnt
                     }
                 }
                 ingest_and_process_event(raw)
@@ -525,7 +564,8 @@ async def execute_scheduled_batch_job(trigger_reason: str = "scheduled", usernam
         if retrain_ml:
             try:
                 from ml.train_intent_model import train_and_evaluate
-                new_model = train_and_evaluate()
+                # Jalankan training CPU-bound di thread terpisah agar event loop FastAPI tidak freeze
+                new_model = await asyncio.to_thread(train_and_evaluate)
                 ml_model = new_model
                 processor.model = new_model
                 retrained = True
@@ -565,20 +605,20 @@ async def scheduled_batch_worker():
             should_run = True
             reason = f"wall_clock_{hhmm_now}_WIB"
 
-        # 2. Cek jadwal interval berkala (misal tiap 240 menit / 4 jam)
+        # 2. Cek jadwal interval berkala (misal tiap 240 menit / 4 jam; gunakan _boot_utc jika belum pernah run)
         interval_m = batch_scheduler_state.get("interval_minutes", 0)
         if not should_run and interval_m > 0:
             last_str = batch_scheduler_state.get("last_run_at")
+            ref_dt = _boot_utc
             if last_str:
                 try:
-                    last_dt = datetime.fromisoformat(last_str.replace("Z", "+00:00"))
-                    if last_dt.tzinfo is None:
-                        last_dt = last_dt.replace(tzinfo=timezone.utc)
-                    if (now_utc - last_dt).total_seconds() >= interval_m * 60:
-                        should_run = True
-                        reason = f"interval_{interval_m}m"
+                    parsed = datetime.fromisoformat(last_str.replace("Z", "+00:00"))
+                    ref_dt = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
                 except Exception:
-                    pass
+                    ref_dt = _boot_utc
+            if (now_utc - ref_dt).total_seconds() >= interval_m * 60:
+                should_run = True
+                reason = f"interval_{interval_m}m"
 
         if should_run:
             asyncio.create_task(execute_scheduled_batch_job(trigger_reason=reason))
@@ -613,12 +653,11 @@ async def shutdown_event():
 @app.post("/api/v1/admin/reset-session", tags=["Admin"])
 def admin_reset_session(
     role: Optional[str] = Header("viewer", alias="role"),
-    x_user_role: Optional[str] = Header(None, alias="X-User-Role")
+    x_user_role: Optional[str] = Header(None, alias="X-User-Role"),
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
 ):
     """Endpoint khusus peran Admin untuk mereset sesi live streaming (F-16)."""
-    user_role = x_user_role or role or "viewer"
-    if user_role.lower() != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Akses ditolak: Hanya peran 'admin' yang diizinkan.")
+    verify_access(x_user_role, role, "admin", x_api_key)
     global recent_comments_buffer
     recent_comments_buffer.clear()
     return {"status": "SUCCESS", "message": "Sesi streaming berhasil direset oleh Admin."}
@@ -1165,11 +1204,10 @@ def update_batch_schedule(
     req: BatchScheduleUpdateRequest,
     role: Optional[str] = Header("viewer", alias="role"),
     x_user_role: Optional[str] = Header(None, alias="X-User-Role"),
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
 ):
     """Mengubah konfigurasi penjadwalan otomatis Batch Harvester (khusus Admin, F-02 & F-16)."""
-    user_role = x_user_role or role or "viewer"
-    if user_role.lower() != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Akses ditolak: Hanya peran 'admin' yang diizinkan.")
+    verify_access(x_user_role, role, "admin", x_api_key)
 
     if req.enabled is not None:
         batch_scheduler_state["enabled"] = req.enabled
@@ -1192,13 +1230,12 @@ async def trigger_batch_harvest(
     req: BatchHarvestRequest,
     role: Optional[str] = Header("viewer", alias="role"),
     x_user_role: Optional[str] = Header(None, alias="X-User-Role"),
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
 ):
     """
     Memicu Multi-Room TikTok Live Batch Harvester dan melatih ulang model ML (khusus Admin, F-02 & F-11).
     """
-    user_role = x_user_role or role or "viewer"
-    if user_role.lower() != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Akses ditolak: Hanya peran 'admin' yang diizinkan.")
+    verify_access(x_user_role, role, "admin", x_api_key)
 
     return await execute_scheduled_batch_job(
         trigger_reason="manual_api",
@@ -1207,4 +1244,64 @@ async def trigger_batch_harvest(
         duration_sec=req.duration_sec,
         retrain_ml=req.retrain_ml,
     )
+
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics():
+    """Ekspos metrik Prometheus (F-14 & F-15) agar alert_rules.yml bekerja end-to-end."""
+    last_status = batch_scheduler_state.get("last_run_status", "IDLE")
+    batch_ok = 0 if str(last_status).startswith("ERROR") else 1
+    lag_msgs = len(_pending_silver_events)
+    qr = processor.quality_report
+    lines = [
+        "# HELP tikpulse_batch_job_last_status Status eksekusi batch terakhir (1=OK/IDLE, 0=ERROR)",
+        "# TYPE tikpulse_batch_job_last_status gauge",
+        f"tikpulse_batch_job_last_status {batch_ok}",
+        "# HELP tikpulse_stream_consumer_lag_messages Jumlah event tertunda di buffer sebelum flush ke Silver",
+        "# TYPE tikpulse_stream_consumer_lag_messages gauge",
+        f"tikpulse_stream_consumer_lag_messages {lag_msgs}",
+        "# HELP tikpulse_events_processed_total Total event lolos Quality Gate",
+        "# TYPE tikpulse_events_processed_total counter",
+        f"tikpulse_events_processed_total {qr.get('passed', 0)}",
+        "# HELP tikpulse_dlq_events_total Total event ditolak ke DLQ",
+        "# TYPE tikpulse_dlq_events_total counter",
+        f"tikpulse_dlq_events_total {qr.get('failed_quarantine', 0)}",
+        "# HELP tikpulse_duplicates_skipped_total Total event duplikat yang dibuang",
+        "# TYPE tikpulse_duplicates_skipped_total counter",
+        f"tikpulse_duplicates_skipped_total {qr.get('duplicates_skipped', 0)}",
+        "# HELP tikpulse_api_requests_total Total panggilan API yang melewati verify_access",
+        "# TYPE tikpulse_api_requests_total counter",
+        f"tikpulse_api_requests_total {_api_requests_total}",
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
+
+
+@app.get("/api/v1/live/stream", tags=["Live Streaming"])
+async def live_comments_sse(
+    role: Optional[str] = Header("viewer", alias="role"),
+    x_user_role: Optional[str] = Header(None, alias="X-User-Role"),
+    once: bool = Query(default=False, description="Kirim 1 snapshot lalu tutup (berguna untuk smoke test)"),
+):
+    """Server-Sent Events (SSE) stream untuk pembaruan komentar & mode live secara real-time."""
+    verify_access(x_user_role, role, "viewer")
+
+    async def event_generator():
+        last_top_id = None
+        while True:
+            top_id = recent_comments_buffer[0].get("event_id") if recent_comments_buffer else None
+            if top_id != last_top_id or once:
+                last_top_id = top_id
+                payload = {
+                    "streamer": active_streamer,
+                    "session_id": active_session_id,
+                    "stream_mode": stream_mode,
+                    "comments": recent_comments_buffer[:15],
+                }
+                yield f"event: live_update\ndata: {json.dumps(payload, default=str)}\n\n"
+            if once:
+                break
+            await asyncio.sleep(1.0)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
 

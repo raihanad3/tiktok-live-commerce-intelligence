@@ -154,4 +154,32 @@ def test_auto_label_intent_harvester():
     assert auto_label_intent("halo kak salam dari bandung")[0] == "CASUAL"
 
 
+def test_prometheus_metrics_endpoint():
+    """Menguji endpoint /metrics agar Prometheus dan alert_rules.yml bekerja."""
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    body = response.text
+    assert "tikpulse_batch_job_last_status" in body
+    assert "tikpulse_stream_consumer_lag_messages" in body
+
+
+def test_sse_live_stream_endpoint():
+    """Menguji endpoint SSE /api/v1/live/stream?once=true."""
+    response = client.get("/api/v1/live/stream?once=true", headers={"role": "viewer"})
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers.get("content-type", "")
+    assert "event: live_update" in response.text
+
+
+def test_admin_api_key_enforcement_when_configured(monkeypatch):
+    """Jika TIKPULSE_ADMIN_API_KEY diset, akses admin tanpa key valid ditolak (HTTP 401)."""
+    import serving.app as app_mod
+    monkeypatch.setattr(app_mod, "ADMIN_API_KEY", "secret-key-2026")
+    res_bad = client.post("/api/v1/admin/reset-session", headers={"role": "admin", "X-API-Key": "wrong"})
+    assert res_bad.status_code == 401
+    res_ok = client.post("/api/v1/admin/reset-session", headers={"role": "admin", "X-API-Key": "secret-key-2026"})
+    assert res_ok.status_code == 200
+
+
+
 

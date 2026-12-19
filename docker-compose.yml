@@ -96,7 +96,7 @@ services:
       /bin/sh -c "
       /usr/bin/mc alias set myminio http://minio:9000 ${MINIO_ROOT_USER:-minio_admin} ${MINIO_ROOT_PASSWORD:-minio_secure_password_2026};
       /usr/bin/mc mb myminio/${MINIO_BUCKET_NAME:-tikpulse-lakehouse} || true;
-      /usr/bin/mc anonymous set download myminio/${MINIO_BUCKET_NAME:-tikpulse-lakehouse};
+      /usr/bin/mc anonymous set none myminio/${MINIO_BUCKET_NAME:-tikpulse-lakehouse};
       exit 0;
       "
 

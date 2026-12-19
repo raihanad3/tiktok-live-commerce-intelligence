@@ -14,6 +14,8 @@ import re
 import json
 import time
 import joblib
+import sqlite3
+from collections import OrderedDict
 import pandas as pd
 from datetime import datetime, timezone
 from kafka import KafkaConsumer, KafkaProducer
@@ -28,26 +30,84 @@ TOPIC_DLQ = os.getenv("REDPANDA_TOPIC_DLQ", "tiktok.events.dlq")
 CATALOG_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "data", "batch", "catalog_products.csv")
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "ml", "model_intent.joblib")
 SILVER_OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data", "silver")
+DLQ_OUTPUT_FILE = os.path.join(os.path.dirname(__file__), "..", "..", "data", "dlq", "dlq_events.jsonl")
+DEFAULT_DEDUP_DB_PATH = os.path.join(SILVER_OUTPUT_DIR, "_dedup_state.db")
 
-# Pastikan folder silver ada
+# Pastikan folder silver & dlq ada
 os.makedirs(SILVER_OUTPUT_DIR, exist_ok=True)
+os.makedirs(os.path.dirname(DLQ_OUTPUT_FILE), exist_ok=True)
+
+
+class BoundedDedupStore:
+    """Penyimpanan event_id terdeduplikasi: bounded LRU di RAM + opsional SQLite persisten."""
+
+    def __init__(self, max_memory_items: int = 50000, db_path: str = None):
+        self.max_memory_items = max_memory_items
+        self._seen = OrderedDict()
+        self.db_path = db_path
+        if self.db_path:
+            os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+            with sqlite3.connect(self.db_path, timeout=10.0) as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS seen_events (event_id TEXT PRIMARY KEY, seen_at REAL)"
+                )
+
+    def seen_or_add(self, event_id: str) -> bool:
+        """Mengembalikan True jika event_id sudah pernah terlihat; jika belum, catat dan kembalikan False."""
+        if event_id in self._seen:
+            self._seen.move_to_end(event_id)
+            return True
+
+        if self.db_path:
+            with sqlite3.connect(self.db_path, timeout=10.0) as conn:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO seen_events (event_id, seen_at) VALUES (?, ?)",
+                    (event_id, time.time()),
+                )
+                if cur.rowcount == 0:
+                    self._remember_in_ram(event_id)
+                    return True
+
+        self._remember_in_ram(event_id)
+        return False
+
+    def _remember_in_ram(self, event_id: str) -> None:
+        self._seen[event_id] = True
+        if len(self._seen) > self.max_memory_items:
+            self._seen.popitem(last=False)
+
 
 class BronzeToSilverProcessor:
-    def __init__(self):
-        self.seen_event_ids = set()
+    def __init__(self, dedup_db_path: str = None, dlq_file_path: str = DLQ_OUTPUT_FILE):
+        self.dedup_store = BoundedDedupStore(db_path=dedup_db_path)
+        self.dlq_file_path = dlq_file_path
+        self._model_mtime = None
         self.model = self._load_ml_model()
         self.catalog_df = self._load_catalog()
         self.quality_report = {"passed": 0, "failed_quarantine": 0, "duplicates_skipped": 0}
 
     def _load_ml_model(self):
-        """Memuat model inferensi ML."""
+        """Memuat model inferensi ML serta mencatat mtime untuk hot-reload."""
         if os.path.exists(MODEL_PATH):
             try:
+                self._model_mtime = os.path.getmtime(MODEL_PATH)
                 print(f"[PROCESSOR] Memuat model ML dari {MODEL_PATH}")
                 return joblib.load(MODEL_PATH)
             except Exception as e:
                 print(f"[WARN] Gagal memuat model: {e}")
         return None
+
+    def _maybe_reload_model(self):
+        """Muat ulang model otomatis jika file model_intent.joblib di disk diperbarui."""
+        if os.path.exists(MODEL_PATH):
+            try:
+                mtime = os.path.getmtime(MODEL_PATH)
+                if self._model_mtime is None or mtime > self._model_mtime:
+                    self.model = joblib.load(MODEL_PATH)
+                    self._model_mtime = mtime
+            except Exception as e:
+                print(f"[WARN] Gagal hot-reload model: {e}")
 
     def _load_catalog(self):
         """Memuat katalog batch untuk pengayaan etalase."""
@@ -56,14 +116,21 @@ class BronzeToSilverProcessor:
         return pd.DataFrame()
 
     def extract_etalase_number(self, text: str, catalog_df: pd.DataFrame = None):
-        """Ekstraksi nomor etalase dari komentar menggunakan regex dan keyword matching."""
+        """Ekstraksi nomor etalase dari komentar menggunakan regex presisi dan keyword matching."""
         if not text:
             return None
 
-        # Pola 1: 'no 1', 'nomor 2', 'etalase 3', 'eta 4', 'etls 4', 'spill 5', '#6', 'co 7'
-        match = re.search(r'(?:no|nomor|etalase|etls|eta|co|spill|#)\s*([0-9]{1,2})', text, re.IGNORECASE)
+        # Pola 1: 'no 1', 'nomor 2', 'etalase 3', 'eta 4', 'etls 4', 'spill 5', '#6', 'co no 10'
+        # Hindari salah tangkap kuantitas/harga setelah 'co'/'no' seperti 'co 2 pcs' atau 'co 100k'
+        match = re.search(
+            r'\b(?:(?:co\s+)?(?:no|nomor|etalase|etls|eta)|spill)\s*([0-9]{1,2})(?!\s*(?:pcs|buah|biji|pack|lusin|k|rb|ribu|jt|juta|%|cm|kg|gr|ml)\b)|#\s*([0-9]{1,2})\b',
+            text,
+            re.IGNORECASE,
+        )
         if match:
-            return int(match.group(1))
+            val = match.group(1) or match.group(2)
+            if val:
+                return int(val)
 
         # Pola 2: Cocokkan kata kunci produk dari katalog (pilih keyword paling spesifik)
         target_df = catalog_df if catalog_df is not None and not catalog_df.empty else self.catalog_df
@@ -108,38 +175,71 @@ class BronzeToSilverProcessor:
         """
         Quality Gate (F-08):
         - event_id wajib ada dan tidak kosong
-        - timestamp valid
-        - comment_text tidak boleh kosong
+        - event_type valid (jika disertakan)
+        - comment_text tidak boleh kosong & tidak melebihi batas wajar
+        - nilai gift (diamond_count / repeat_count) tidak boleh negatif
         """
         event_id = event.get("event_id")
         if not event_id or str(event_id).strip() == "":
             return False, "EMPTY_EVENT_ID"
 
+        event_type = event.get("event_type")
+        if event_type and event_type not in {"comment", "gift", "room_stats", "oec_shopping"}:
+            return False, f"INVALID_EVENT_TYPE:{event_type}"
+
         data = event.get("data", {})
-        if event.get("event_type") == "comment":
+        if not isinstance(data, dict):
+            return False, "INVALID_DATA_PAYLOAD"
+
+        if event_type == "comment":
             comment = data.get("comment_text")
             if not comment or str(comment).strip() == "":
                 return False, "EMPTY_COMMENT_TEXT"
+            if len(str(comment)) > 1000:
+                return False, "COMMENT_TOO_LONG"
+
+        if event_type == "gift":
+            try:
+                diamond = float(data.get("diamond_count", 0))
+                repeat = int(data.get("repeat_count", 1))
+                if diamond < 0 or repeat < 1:
+                    return False, "NEGATIVE_GIFT_VALUE"
+            except (TypeError, ValueError):
+                return False, "INVALID_GIFT_NUMERIC"
 
         return True, "PASSED"
 
+    def _record_dlq(self, raw_event: dict, reason: str, producer: KafkaProducer = None) -> None:
+        dlq_entry = {
+            "event": raw_event,
+            "quarantine_reason": reason,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        if producer:
+            producer.send(TOPIC_DLQ, value=dlq_entry)
+        elif self.dlq_file_path:
+            try:
+                os.makedirs(os.path.dirname(self.dlq_file_path), exist_ok=True)
+                with open(self.dlq_file_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(dlq_entry, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+
     def process_single_event(self, raw_event: dict, producer: KafkaProducer = None) -> dict:
         """Memproses 1 event mentah dari Bronze ke Silver."""
-        event_id = raw_event.get("event_id")
+        event_id = str(raw_event.get("event_id") or "").strip()
 
-        # 1. Deduplikasi (F-05)
-        if event_id in self.seen_event_ids:
-            self.quality_report["duplicates_skipped"] += 1
-            return None
-        self.seen_event_ids.add(event_id)
-
-        # 2. Quality Gate (F-08)
+        # 1. Quality Gate (F-08) sebelum mencatat seen_event_id agar event tanpa event_id tetap ke DLQ
         is_valid, reason = self.validate_quality_gate(raw_event)
         if not is_valid:
             self.quality_report["failed_quarantine"] += 1
-            print(f"[DLQ] Event {event_id} ditolak karena {reason}. Diteruskan ke DLQ.")
-            if producer:
-                producer.send(TOPIC_DLQ, value={"event": raw_event, "quarantine_reason": reason, "timestamp": time.time()})
+            print(f"[DLQ] Event {event_id or '<EMPTY>'} ditolak karena {reason}. Diteruskan ke DLQ.")
+            self._record_dlq(raw_event, reason, producer)
+            return None
+
+        # 2. Deduplikasi (F-05)
+        if self.dedup_store.seen_or_add(event_id):
+            self.quality_report["duplicates_skipped"] += 1
             return None
 
         self.quality_report["passed"] += 1
@@ -158,14 +258,15 @@ class BronzeToSilverProcessor:
             comment_text = data.get("comment_text", "")
             extracted_etalase = self.extract_etalase_number(comment_text, store_cat)
 
-            # 4. ML Inference (F-12)
+            # 4. ML Inference (F-12) dengan auto hot-reload bila file model berubah
+            self._maybe_reload_model()
             if self.model:
                 try:
                     pred = self.model.predict([comment_text])[0]
                     proba = self.model.predict_proba([comment_text]).max() if hasattr(self.model, "predict_proba") else 0.85
                     ml_intent = pred
                     ml_score = round(float(proba), 4)
-                except Exception as e:
+                except Exception:
                     ml_intent = "INFERENCE_ERROR"
 
         # Konversi Gift Koin ke Rupiah
@@ -175,7 +276,7 @@ class BronzeToSilverProcessor:
             repeat = data.get("repeat_count", 1)
             gift_val_idr = diamond * repeat * 250  # 1 koin ~ Rp 250
 
-        # Ambil detail produk dari katalog toko yang sesuai
+        # Ambil detail produk dari katalog toko yang sesuai (tanpa mengarang harga palsu jika tidak ada di katalog)
         product_name = None
         price_idr = None
         if extracted_etalase and not store_cat.empty:
@@ -186,7 +287,7 @@ class BronzeToSilverProcessor:
             else:
                 subj = self.extract_product_subject(data.get("comment_text", "")) if event_type == "comment" else ""
                 product_name = f"Etalase #{extracted_etalase} - {subj}" if subj else f"Etalase #{extracted_etalase}"
-                price_idr = 75000
+                price_idr = None
 
         silver_record = {
             "event_id": event_id,
@@ -210,8 +311,8 @@ class BronzeToSilverProcessor:
         return silver_record
 
 def run_consumer():
-    """Menjalankan stream consumer berkelanjutan."""
-    processor = BronzeToSilverProcessor()
+    """Menjalankan stream consumer berkelanjutan dengan manual offset commit (anti data-loss)."""
+    processor = BronzeToSilverProcessor(dedup_db_path=DEFAULT_DEDUP_DB_PATH)
     
     try:
         consumer = KafkaConsumer(
@@ -219,7 +320,7 @@ def run_consumer():
             bootstrap_servers=KAFKA_BOOTSTRAP.split(","),
             value_deserializer=lambda m: json.loads(m.decode("utf-8")),
             auto_offset_reset="earliest",
-            enable_auto_commit=True,
+            enable_auto_commit=False,
             group_id="tikpulse_silver_group"
         )
         producer = KafkaProducer(
@@ -241,13 +342,23 @@ def run_consumer():
             buffer.append(silver_record)
             print(f"[SILVER] Event: {silver_record['event_type']} | Intent: {silver_record['ml_intent']} | Etalase: {silver_record['extracted_etalase']}")
 
-        # Simpan ke Parquet setiap 20 records atau setiap 10 detik
+        # Simpan ke Parquet terpartisi (year/month/day/hour) setiap 20 records atau setiap 10 detik, lalu commit offset
         if len(buffer) >= 20 or (time.time() - last_flush > 10 and buffer):
             df_silver = pd.DataFrame(buffer)
-            timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-            parquet_path = os.path.join(SILVER_OUTPUT_DIR, f"silver_events_{timestamp_str}.parquet")
+            now_utc = datetime.now(timezone.utc)
+            part_dir = os.path.join(
+                SILVER_OUTPUT_DIR,
+                f"year={now_utc.strftime('%Y')}",
+                f"month={now_utc.strftime('%m')}",
+                f"day={now_utc.strftime('%d')}",
+                f"hour={now_utc.strftime('%H')}",
+            )
+            os.makedirs(part_dir, exist_ok=True)
+            timestamp_str = now_utc.strftime("%Y%m%d_%H%M%S_%f")
+            parquet_path = os.path.join(part_dir, f"silver_events_{timestamp_str}.parquet")
             df_silver.to_parquet(parquet_path, engine="pyarrow", index=False)
-            print(f" -> [PARQUET SAVED] {len(buffer)} baris disimpan ke: {parquet_path}")
+            consumer.commit()
+            print(f" -> [PARQUET SAVED & COMMITTED] {len(buffer)} baris disimpan ke: {parquet_path}")
             buffer.clear()
             last_flush = time.time()
 
