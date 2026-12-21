@@ -20,6 +20,8 @@ import hashlib
 import random
 import re
 import asyncio
+import threading
+from collections import deque
 import joblib
 import sqlite3
 import pandas as pd
@@ -40,7 +42,7 @@ except ImportError:
 # Pastikan src ada di path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from pipeline.bronze_to_silver import BronzeToSilverProcessor, SILVER_OUTPUT_DIR
-from pipeline.silver_to_gold import aggregate_silver_to_gold, init_gold_tables
+from pipeline.silver_to_gold import aggregate_silver_to_gold, init_gold_tables, upsert_session_gold_snapshot
 from common.store_catalog import get_store_catalog, get_store_comments, detect_store_niche, save_custom_store_catalog
 
 app = FastAPI(
@@ -83,11 +85,28 @@ is_simulation_enabled = False       # Default False: Tidak membuat komentar pals
 stream_mode = "OFFLINE"             # "REALTIME_TIKTOK_LIVE" | "OFFLINE" | "SIMULATION_FALLBACK"
 is_real_live_connected = False
 tiktok_client_instance = None
-recent_comments_buffer = []
+recent_comments_buffer: deque = deque(maxlen=200)
 _pending_silver_events = []
 _last_silver_flush = time.time()
 _boot_utc = datetime.now(timezone.utc)
 _api_requests_total = 0
+
+# State in-memory O(1) untuk hot-path tanpa I/O disk/DB di event loop WebSocket
+_state_lock = threading.Lock()
+_session_summary = {
+    "total_comments": 0,
+    "total_gift_revenue_idr": 0,
+    "purchase_intent_count": 0,
+    "question_count": 0,
+    "complaint_count": 0,
+    "last_latency_ms": 0.0,
+}
+_session_product_demand: dict[int, dict] = {}
+_session_top_gifters: dict[str, dict] = {}
+_gift_streak_tracker: dict[str, int] = {}
+_sse_subscribers: set[asyncio.Queue] = set()
+_main_event_loop: Optional[asyncio.AbstractEventLoop] = None
+_flush_trigger_event: Optional[asyncio.Event] = None
 
 IS_POSTGRES_AVAILABLE = None
 _POSTGRES_LAST_CHECK = 0.0
@@ -96,8 +115,146 @@ _POSTGRES_LAST_CHECK = 0.0
 def _open_sqlite_dict_conn():
     conn = sqlite3.connect(SQLITE_DB_PATH, timeout=10.0)
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _reset_in_memory_session_state() -> None:
+    """Membersihkan seluruh buffer & agregat O(1) sesi aktif saat reset/ganti toko."""
+    with _state_lock:
+        recent_comments_buffer.clear()
+        _session_summary["total_comments"] = 0
+        _session_summary["total_gift_revenue_idr"] = 0
+        _session_summary["purchase_intent_count"] = 0
+        _session_summary["question_count"] = 0
+        _session_summary["complaint_count"] = 0
+        _session_summary["last_latency_ms"] = 0.0
+        _session_product_demand.clear()
+        _session_top_gifters.clear()
+        _gift_streak_tracker.clear()
+
+
+def _compute_gift_delta(group_id: str, repeat_count: int, repeat_end: bool = False) -> int:
+    """Delta-tracking combo gift agar 1-tap Mawar & combo masuk di detik ke-0 tanpa double-count."""
+    rep = max(int(repeat_count or 1), 1)
+    if not group_id:
+        return rep
+    with _state_lock:
+        prev = _gift_streak_tracker.get(group_id, 0)
+        delta = rep - prev
+        if delta > 0:
+            _gift_streak_tracker[group_id] = rep
+        if repeat_end:
+            _gift_streak_tracker.pop(group_id, None)
+        elif len(_gift_streak_tracker) > 2000:
+            oldest_key = next(iter(_gift_streak_tracker))
+            _gift_streak_tracker.pop(oldest_key, None)
+    return delta if delta > 0 else 0
+
+
+def _build_live_summary_dict() -> dict:
+    with _state_lock:
+        s = dict(_session_summary)
+    return {
+        "session_id": active_session_id,
+        "streamer": active_streamer,
+        "stream_mode": stream_mode,
+        "is_real_live": is_real_live_connected,
+        "is_simulation_enabled": is_simulation_enabled,
+        "niche": active_niche,
+        "total_comments": s["total_comments"],
+        "total_gift_revenue_idr": s["total_gift_revenue_idr"],
+        "purchase_intent_count": s["purchase_intent_count"],
+        "question_count": s["question_count"],
+        "complaint_count": s["complaint_count"],
+        "last_latency_ms": s["last_latency_ms"],
+    }
+
+
+def _build_sse_payload(new_event: Optional[dict] = None) -> dict:
+    with _state_lock:
+        latest_comments = list(recent_comments_buffer)[:15]
+    return {
+        "streamer": active_streamer,
+        "session_id": active_session_id,
+        "stream_mode": stream_mode,
+        "is_real_live": is_real_live_connected,
+        "is_simulation_enabled": is_simulation_enabled,
+        "niche": active_niche,
+        "event": new_event,
+        "comments": latest_comments,
+        "summary": _build_live_summary_dict(),
+    }
+
+
+def _push_to_sse_queues(message: str) -> None:
+    stale = []
+    for q in list(_sse_subscribers):
+        try:
+            q.put_nowait(message)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+                q.put_nowait(message)
+            except Exception:
+                stale.append(q)
+        except Exception:
+            stale.append(q)
+    for q in stale:
+        _sse_subscribers.discard(q)
+
+
+def _broadcast_sse_update(new_event: Optional[dict] = None) -> None:
+    if not _sse_subscribers:
+        return
+    message = f"event: live_update\ndata: {json.dumps(_build_sse_payload(new_event), default=str)}\n\n"
+    if _main_event_loop is not None and _main_event_loop.is_running():
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is _main_event_loop:
+            _push_to_sse_queues(message)
+        else:
+            _main_event_loop.call_soon_threadsafe(_push_to_sse_queues, message)
+    else:
+        _push_to_sse_queues(message)
+
+
+async def _safe_disconnect_tiktok_client(client) -> None:
+    """Memutus koneksi TikTokLiveClient dengan aman tanpa macet atau memicu CancelledError/RuntimeError."""
+    if not client:
+        return
+    try:
+        if hasattr(client, "remove_all_listeners"):
+            client.remove_all_listeners()
+    except (Exception, asyncio.CancelledError):
+        pass
+    try:
+        await asyncio.wait_for(client.disconnect(close_client=False), timeout=2.0)
+    except (Exception, asyncio.CancelledError):
+        pass
+    try:
+        task = getattr(client, "_event_loop_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=1.0)
+            except (Exception, asyncio.CancelledError):
+                pass
+    except (Exception, asyncio.CancelledError):
+        pass
+    try:
+        web = getattr(client, "web", None)
+        if web is not None and hasattr(web, "close"):
+            res = web.close()
+            if asyncio.iscoroutine(res):
+                await asyncio.wait_for(res, timeout=1.0)
+    except (Exception, asyncio.CancelledError):
+        pass
 
 
 class DatabaseContext:
@@ -171,20 +328,12 @@ SAMPLE_BUYERS = ["Anisa_Style", "Kevin_Sneaker", "Citra_Dewi", "Rian_Fashion", "
 last_aggregate_time = 0
 
 
-def _flush_pending_silver_events(force: bool = False) -> None:
-    """Menulis batch Silver Parquet terpartisi tanpa truncating (.tail(300)) dan tanpa O(N^2) rewrite."""
-    global _pending_silver_events, _last_silver_flush, active_streamer, active_session_id
+def _write_silver_parquet_batch(batch: list, streamer: str, session_id: str) -> None:
+    """Menulis batch Silver Parquet terpartisi secara atomic di thread terpisah."""
+    if not batch:
+        return
     now_t = time.time()
-    if not _pending_silver_events:
-        return
-    if not force and len(_pending_silver_events) < 10 and (now_t - _last_silver_flush) < 2.0:
-        return
-
-    batch = list(_pending_silver_events)
-    _pending_silver_events.clear()
-    _last_silver_flush = now_t
-
-    clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", active_streamer.replace("@", "")).strip(".") or "unknown"
+    clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", streamer.replace("@", "")).strip(".") or "unknown"
     now_utc = datetime.now(timezone.utc)
     part_dir = os.path.join(
         SILVER_OUTPUT_DIR,
@@ -194,30 +343,159 @@ def _flush_pending_silver_events(force: bool = False) -> None:
         f"hour={now_utc.strftime('%H')}",
     )
     os.makedirs(part_dir, exist_ok=True)
-    parquet_filename = f"silver_{clean_name}_{active_session_id}_{int(now_t * 1000)}.parquet"
+    parquet_filename = f"silver_{clean_name}_{session_id}_{int(now_t * 1000)}.parquet"
     parquet_path = os.path.join(part_dir, parquet_filename)
     pd.DataFrame(batch).to_parquet(parquet_path, engine="pyarrow", index=False)
 
 
+def _flush_silver_and_gold_sync(force: bool = False) -> None:
+    """Drain micro-batch Silver + snapshot Gold aktif dan tulis ke disk/DB di luar event loop."""
+    global _last_silver_flush
+    now_t = time.time()
+    with _state_lock:
+        if not _pending_silver_events:
+            return
+        if not force and len(_pending_silver_events) < 50 and (now_t - _last_silver_flush) < 2.0:
+            return
+        batch = list(_pending_silver_events)
+        _pending_silver_events.clear()
+        _last_silver_flush = now_t
+        sess_id = active_session_id
+        streamer = active_streamer
+        snapshot = {
+            "session_id": sess_id,
+            "streamer": streamer,
+            "summary": dict(_session_summary),
+            "product_demand": [dict(v) for v in _session_product_demand.values()],
+            "top_gifters": [dict(v) for v in _session_top_gifters.values()],
+            "new_predictions": [e for e in batch if e.get("event_type") == "comment"],
+        }
+
+    try:
+        _write_silver_parquet_batch(batch, streamer, sess_id)
+    except Exception as e:
+        print(f"[SILVER FLUSH ERROR] {e}")
+
+    try:
+        upsert_session_gold_snapshot(snapshot)
+    except Exception as e:
+        print(f"[GOLD UPSERT ERROR] {e}")
+
+
+def _flush_pending_silver_events(force: bool = False) -> None:
+    """Alias kompatibilitas untuk mem-flush buffer Silver & Gold secara sinkron."""
+    _flush_silver_and_gold_sync(force=force)
+
+
+def _signal_background_flush() -> None:
+    if _flush_trigger_event is not None and _main_event_loop is not None and _main_event_loop.is_running():
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is _main_event_loop:
+            _flush_trigger_event.set()
+        else:
+            _main_event_loop.call_soon_threadsafe(_flush_trigger_event.set)
+
+
+async def background_persistence_worker():
+    """Menulis micro-batch Parquet & upsert Gold di thread terpisah agar WebSocket selalu instan."""
+    while True:
+        try:
+            if _flush_trigger_event is not None:
+                try:
+                    await asyncio.wait_for(_flush_trigger_event.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+                _flush_trigger_event.clear()
+            else:
+                await asyncio.sleep(2.0)
+
+            if _pending_silver_events:
+                await asyncio.to_thread(_flush_silver_and_gold_sync, True)
+        except Exception as e:
+            print(f"[BG FLUSH WORKER ERROR] {e}")
+            await asyncio.sleep(1.0)
+
+
 def ingest_and_process_event(raw_event: dict):
-    """Memproses raw event lewat pipeline Bronze -> Silver -> Gold secara aman tanpa kehilangan riwayat."""
-    global recent_comments_buffer, _pending_silver_events, last_aggregate_time
+    """Hot-path O(1) murni di RAM (< 5 ms): 0 disk I/O & 0 DB query di event loop WebSocket."""
     try:
         processed = processor.process_single_event(raw_event)
-        if processed:
-            recent_comments_buffer.insert(0, processed)
-            if len(recent_comments_buffer) > 40:
-                recent_comments_buffer.pop()
+        if not processed:
+            return None
+
+        ev_type = processed.get("event_type")
+        intent = processed.get("ml_intent")
+        et = processed.get("extracted_etalase")
+        ev_time = processed.get("event_time")
+        need_flush = False
+
+        with _state_lock:
+            recent_comments_buffer.appendleft(processed)
+            _session_summary["last_latency_ms"] = float(processed.get("process_latency_ms") or 0.0)
+
+            if ev_type == "comment":
+                _session_summary["total_comments"] += 1
+                if intent == "INTENT_BUY":
+                    _session_summary["purchase_intent_count"] += 1
+                elif intent == "QUESTION":
+                    _session_summary["question_count"] += 1
+                elif intent == "COMPLAINT":
+                    _session_summary["complaint_count"] += 1
+
+                if et is not None:
+                    et_int = int(et)
+                    item = _session_product_demand.get(et_int)
+                    if item is None:
+                        item = {
+                            "etalase_no": et_int,
+                            "product_name": processed.get("matched_product_name") or f"Etalase #{et_int}",
+                            "price_idr": int(processed.get("matched_price_idr") or 0),
+                            "request_count": 0,
+                            "high_intent_count": 0,
+                            "last_requested_at": ev_time,
+                        }
+                        _session_product_demand[et_int] = item
+                    else:
+                        if processed.get("matched_product_name"):
+                            item["product_name"] = processed["matched_product_name"]
+                        if processed.get("matched_price_idr"):
+                            item["price_idr"] = int(processed["matched_price_idr"])
+                    item["request_count"] += 1
+                    if intent == "INTENT_BUY":
+                        item["high_intent_count"] += 1
+                    item["last_requested_at"] = ev_time
+
+            elif ev_type == "gift":
+                gval = int(processed.get("gift_value_idr") or 0)
+                _session_summary["total_gift_revenue_idr"] += gval
+                uid = str(processed.get("user_id") or processed.get("nickname") or "unknown")
+                nick = str(processed.get("nickname") or "Sultan_Live")
+                g_entry = _session_top_gifters.get(uid)
+                if g_entry is None:
+                    g_entry = {
+                        "user_id": uid,
+                        "nickname": nick,
+                        "total_gift_idr": 0,
+                        "gift_count": 0,
+                        "last_gift_at": ev_time,
+                    }
+                    _session_top_gifters[uid] = g_entry
+                g_entry["nickname"] = nick
+                g_entry["total_gift_idr"] += gval
+                g_entry["gift_count"] += 1
+                g_entry["last_gift_at"] = ev_time
 
             _pending_silver_events.append(processed)
-            _flush_pending_silver_events(force=False)
+            need_flush = len(_pending_silver_events) >= 50
 
-            now_t = time.time()
-            if now_t - last_aggregate_time > 3.0:
-                last_aggregate_time = now_t
-                _flush_pending_silver_events(force=True)
-                aggregate_silver_to_gold()
-            return processed
+        if need_flush:
+            _signal_background_flush()
+
+        _broadcast_sse_update(processed)
+        return processed
     except Exception as e:
         print(f"[INGEST ERROR] {e}")
     return None
@@ -253,8 +531,11 @@ async def try_connect_tiktok_live(username: str) -> bool:
                     user_nick = getattr(event.user, "nickname", None) or getattr(event.user, "unique_id", "TikTok_User")
                     user_id = str(getattr(event.user, "id", None) or getattr(event.user, "user_id", user_id))
 
-                ev_id = str(getattr(event, "id", "") or "")
-                if not ev_id:
+                common = getattr(event, "common", None)
+                msg_id = getattr(common, "msg_id", None) or getattr(event, "id", None)
+                if msg_id:
+                    ev_id = f"tt_{msg_id}"
+                else:
                     ev_id = "evt_" + hashlib.sha256(f"{active_session_id}|comment|{user_id}|{comm_text}".encode("utf-8")).hexdigest()[:12]
                 ev_time_ms = getattr(event, "create_time", None)
                 ev_time_iso = (
@@ -283,9 +564,6 @@ async def try_connect_tiktok_live(username: str) -> bool:
             if not is_streaming_active:
                 return
             try:
-                if getattr(event, "streaking", False):
-                    return
-
                 gift_name = "Gift"
                 diamonds = 1
                 if hasattr(event, "gift") and event.gift:
@@ -298,10 +576,19 @@ async def try_connect_tiktok_live(username: str) -> bool:
                     user_nick = getattr(event.user, "nickname", None) or getattr(event.user, "unique_id", "Sultan_Live")
                     user_id = str(getattr(event.user, "id", None) or getattr(event.user, "user_id", user_id))
 
-                rep_cnt = getattr(event, "repeat_count", 1)
-                ev_id = str(getattr(event, "id", "") or "")
-                if not ev_id:
-                    ev_id = "evt_" + hashlib.sha256(f"{active_session_id}|gift|{user_id}|{gift_name}|{rep_cnt}".encode("utf-8")).hexdigest()[:12]
+                rep_cnt = int(getattr(event, "repeat_count", 1) or 1)
+                is_streaking = bool(getattr(event, "streaking", False))
+                group_id = str(getattr(event, "group_id", "") or f"{user_id}:{gift_name}")
+                delta = _compute_gift_delta(group_id, rep_cnt, repeat_end=not is_streaking)
+                if delta <= 0:
+                    return
+
+                common = getattr(event, "common", None)
+                msg_id = getattr(common, "msg_id", None) or getattr(event, "id", None)
+                if msg_id:
+                    ev_id = f"ttg_{msg_id}_{rep_cnt}"
+                else:
+                    ev_id = "evt_" + hashlib.sha256(f"{active_session_id}|gift|{group_id}|{rep_cnt}".encode("utf-8")).hexdigest()[:12]
                 raw = {
                     "event_id": ev_id,
                     "session_id": active_session_id,
@@ -313,7 +600,7 @@ async def try_connect_tiktok_live(username: str) -> bool:
                         "nickname": user_nick,
                         "gift_name": gift_name,
                         "diamond_count": diamonds,
-                        "repeat_count": rep_cnt
+                        "repeat_count": delta
                     }
                 }
                 ingest_and_process_event(raw)
@@ -402,8 +689,11 @@ async def try_connect_tiktok_live(username: str) -> bool:
             print(f"[TIKTOK CHECK] Akun @{clean_user} saat ini tidak sedang siaran live.")
             return False
 
-        # Mulai mendengarkan koneksi websocket live secara asinkron
-        await client.start()
+        # Mulai koneksi WebSocket tanpa double live-check (pangkas latensi connect)
+        try:
+            await client.start(fetch_live_check=False)
+        except TypeError:
+            await client.start()
         tiktok_client_instance = client
         is_real_live_connected = True
         stream_mode = "REALTIME_TIKTOK_LIVE"
@@ -626,6 +916,10 @@ async def scheduled_batch_worker():
 
 @app.on_event("startup")
 async def startup_event():
+    global _main_event_loop, _flush_trigger_event
+    _main_event_loop = asyncio.get_running_loop()
+    _flush_trigger_event = asyncio.Event()
+
     # Pastikan skema tabel Gold sudah siap
     try:
         with DatabaseContext() as db:
@@ -633,18 +927,23 @@ async def startup_event():
     except Exception as e:
         print(f"[STARTUP WARN] Inisialisasi Gold Tables: {e}")
 
-    # Jalankan stream worker + batch scheduler terjadwal di background
+    # Jalankan stream worker + background Parquet/Gold flusher + batch scheduler
+    asyncio.create_task(background_persistence_worker())
     asyncio.create_task(continuous_stream_worker())
     asyncio.create_task(scheduled_batch_worker())
 
 @app.on_event("shutdown")
 async def shutdown_event():
     global tiktok_client_instance
-    if tiktok_client_instance:
+    if _pending_silver_events:
         try:
-            await tiktok_client_instance.disconnect(close_client=True)
+            await asyncio.to_thread(_flush_silver_and_gold_sync, True)
         except Exception:
             pass
+    if tiktok_client_instance:
+        old_client = tiktok_client_instance
+        tiktok_client_instance = None
+        await _safe_disconnect_tiktok_client(old_client)
 
 # ========================================================
 # REST API ENDPOINTS
@@ -658,8 +957,8 @@ def admin_reset_session(
 ):
     """Endpoint khusus peran Admin untuk mereset sesi live streaming (F-16)."""
     verify_access(x_user_role, role, "admin", x_api_key)
-    global recent_comments_buffer
-    recent_comments_buffer.clear()
+    _reset_in_memory_session_state()
+    _broadcast_sse_update()
     return {"status": "SUCCESS", "message": "Sesi streaming berhasil direset oleh Admin."}
 
 class SwitchSessionRequest(BaseModel):
@@ -669,7 +968,7 @@ class SwitchSessionRequest(BaseModel):
 @app.post("/api/v1/session/switch", tags=["Session"])
 async def switch_session(req: SwitchSessionRequest, role: str = Header("viewer")):
     """Beralih ke akun TikTok Live lain. Jika akun sedang live, otomatis menyerap komentar asli secara real-time. Jika offline, sistem menampilkan status Toko Sedang Tidak Live tanpa data palsu."""
-    global active_streamer, active_session_id, recent_comments_buffer, active_niche
+    global active_streamer, active_session_id, active_niche
     global tiktok_client_instance, is_real_live_connected, stream_mode, is_simulation_enabled
     verify_access(role, "viewer")
 
@@ -677,19 +976,21 @@ async def switch_session(req: SwitchSessionRequest, role: str = Header("viewer")
     if not clean_user.startswith("@"):
         clean_user = f"@{clean_user}"
 
-    # Disconnect koneksi TikTok Live sebelumnya jika ada
+    # Flush sisa event sesi sebelumnya di thread terpisah sebelum reset
+    if _pending_silver_events:
+        await asyncio.to_thread(_flush_silver_and_gold_sync, True)
+
+    # Disconnect koneksi TikTok Live sebelumnya dengan aman & cepat
     if tiktok_client_instance:
-        try:
-            await tiktok_client_instance.disconnect(close_client=True)
-        except Exception:
-            pass
+        old_client = tiktok_client_instance
         tiktok_client_instance = None
+        await _safe_disconnect_tiktok_client(old_client)
     is_real_live_connected = False
     is_simulation_enabled = False  # Reset simulasi saat ganti toko
 
     active_streamer = clean_user
     active_session_id = f"sess_{int(time.time())}_{clean_user.replace('@', '')}"
-    recent_comments_buffer.clear()
+    _reset_in_memory_session_state()
 
     # Cek apakah user menggunakan manual niche override
     niche_override_used = False
@@ -754,6 +1055,9 @@ def toggle_stream(role: str = Header("viewer")):
 def get_live_comments(role: str = Header("viewer")):
     """Mengambil aliran komentar live terbaru khusus toko aktif."""
     verify_access(role, "viewer")
+    with _state_lock:
+        latest_comments = list(recent_comments_buffer)[:20]
+        total_buf = len(recent_comments_buffer)
     return {
         "streamer": active_streamer,
         "session_id": active_session_id,
@@ -761,8 +1065,8 @@ def get_live_comments(role: str = Header("viewer")):
         "is_real_live": is_real_live_connected,
         "is_streaming": is_streaming_active,
         "is_simulation_enabled": is_simulation_enabled,
-        "total_buffered": len(recent_comments_buffer),
-        "comments": recent_comments_buffer[:20]
+        "total_buffered": total_buf,
+        "comments": latest_comments
     }
 
 @app.get("/api/v1/niches/available", tags=["System"])
@@ -802,38 +1106,37 @@ def health_check():
 
 @app.get("/api/v1/live/summary", tags=["Analytics Marts"])
 def get_live_summary(role: str = Header("viewer")):
-    """Mengambil ringkasan metrik live KHUSUS sesi toko yang sedang aktif."""
+    """Mengambil ringkasan metrik live KHUSUS sesi toko yang sedang aktif (O(1) in-memory saat live)."""
     verify_access(role, "viewer")
     try:
+        mem_summary = _build_live_summary_dict()
+        if mem_summary["total_comments"] > 0 or mem_summary["total_gift_revenue_idr"] > 0 or len(recent_comments_buffer) > 0:
+            return {
+                "data": mem_summary,
+                "stream_mode": stream_mode,
+                "is_real_live": is_real_live_connected,
+                "is_simulation_enabled": is_simulation_enabled,
+                "is_streaming": is_streaming_active,
+                "freshness": "REAL_TIME" if is_real_live_connected else "STANDBY",
+                "retrieved_at": datetime.now(timezone.utc).isoformat()
+            }
+
         with DatabaseContext() as db:
             cur = db.execute_query(
                 "SELECT * FROM mart_live_summary WHERE session_id = %s ORDER BY last_updated DESC LIMIT 1;",
                 (active_session_id,)
             )
             row = cur.fetchone()
-
-            if not row or len(recent_comments_buffer) == 0:
+            if not row:
                 return {
-                    "data": {
-                        "session_id": active_session_id,
-                        "streamer": active_streamer,
-                        "stream_mode": stream_mode,
-                        "is_real_live": is_real_live_connected,
-                        "is_simulation_enabled": is_simulation_enabled,
-                        "niche": detect_store_niche(active_streamer),
-                        "total_comments": len([c for c in recent_comments_buffer if c.get("event_type") == "comment"]),
-                        "total_gift_revenue_idr": sum(c.get("gift_value_idr", 0) for c in recent_comments_buffer if c.get("event_type") == "gift"),
-                        "purchase_intent_count": len([c for c in recent_comments_buffer if c.get("ml_intent") == "INTENT_BUY"]),
-                        "question_count": len([c for c in recent_comments_buffer if c.get("ml_intent") == "QUESTION"]),
-                        "complaint_count": len([c for c in recent_comments_buffer if c.get("ml_intent") == "COMPLAINT"])
-                    },
+                    "data": mem_summary,
                     "stream_mode": stream_mode,
                     "is_real_live": is_real_live_connected,
                     "is_simulation_enabled": is_simulation_enabled,
                     "message": "Toko sedang tidak live." if not is_real_live_connected else "Siaran live aktif."
                 }
             res_dict = dict(row)
-            res_dict["niche"] = detect_store_niche(active_streamer)
+            res_dict["niche"] = active_niche
             res_dict["stream_mode"] = stream_mode
             res_dict["is_real_live"] = is_real_live_connected
             res_dict["is_simulation_enabled"] = is_simulation_enabled
@@ -867,43 +1170,32 @@ def get_product_demand(
                     "price_idr": int(r["price_idr"])
                 }
 
-        # 2. Ambil permintaan produk dari database untuk sesi ini
+        # 2. Gunakan state in-memory O(1) bila aktif; fallback DB jika kosong
         demand_rows_map = {}
-        with DatabaseContext() as db:
-            cur = db.execute_query("""
-                SELECT etalase_no, product_name, price_idr, request_count, high_intent_count, last_requested_at
-                FROM mart_product_demand
-                WHERE session_id = %s
-                ORDER BY request_count DESC, high_intent_count DESC;
-            """, (active_session_id,))
-            for r in cur.fetchall():
-                d = dict(r)
-                et = int(d["etalase_no"])
-                # Selaraskan nama produk dan harga dari katalog resmi/kustom
-                if et in cat_map:
-                    d["product_name"] = cat_map[et]["product_name"]
-                    d["price_idr"] = cat_map[et]["price_idr"]
-                demand_rows_map[et] = d
+        with _state_lock:
+            if _session_product_demand:
+                for et_key, val in _session_product_demand.items():
+                    d = dict(val)
+                    if et_key in cat_map:
+                        d["product_name"] = cat_map[et_key]["product_name"]
+                        d["price_idr"] = cat_map[et_key]["price_idr"]
+                    demand_rows_map[et_key] = d
 
-        # 3. Sinkronkan juga dengan buffer komentar langsung in-memory
-        if recent_comments_buffer:
-            for c in recent_comments_buffer:
-                et = c.get("extracted_etalase")
-                if et:
-                    et = int(et)
-                    pname = cat_map.get(et, {}).get("product_name") or c.get("matched_product_name") or f"Etalase #{et}"
-                    price = cat_map.get(et, {}).get("price_idr") or c.get("matched_price_idr") or 85000
-                    c["matched_product_name"] = pname
-                    c["matched_price_idr"] = price
-                    if et not in demand_rows_map:
-                        demand_rows_map[et] = {
-                            "etalase_no": et,
-                            "product_name": pname,
-                            "price_idr": price,
-                            "request_count": 0,
-                            "high_intent_count": 0,
-                            "last_requested_at": c.get("event_time")
-                        }
+        if not demand_rows_map:
+            with DatabaseContext() as db:
+                cur = db.execute_query("""
+                    SELECT etalase_no, product_name, price_idr, request_count, high_intent_count, last_requested_at
+                    FROM mart_product_demand
+                    WHERE session_id = %s
+                    ORDER BY request_count DESC, high_intent_count DESC;
+                """, (active_session_id,))
+                for r in cur.fetchall():
+                    d = dict(r)
+                    et = int(d["etalase_no"])
+                    if et in cat_map:
+                        d["product_name"] = cat_map[et]["product_name"]
+                        d["price_idr"] = cat_map[et]["price_idr"]
+                    demand_rows_map[et] = d
 
         # 4. Urutkan berdasarkan etalase paling banyak diminta
         sorted_demand = sorted(demand_rows_map.values(), key=lambda x: (x["request_count"], x["high_intent_count"]), reverse=True)
@@ -941,9 +1233,21 @@ def get_product_demand(
 
 @app.get("/api/v1/gifters/leaderboard", tags=["Analytics Marts"])
 def get_top_gifters(limit: int = Query(5, ge=1, le=20), role: str = Header("viewer")):
-    """Mengambil leaderboard saweran Sultan KHUSUS sesi toko yang sedang aktif."""
+    """Mengambil leaderboard saweran Sultan KHUSUS sesi toko yang sedang aktif (O(1) in-memory)."""
     verify_access(role, "viewer")
     try:
+        with _state_lock:
+            if _session_top_gifters:
+                rows = sorted(_session_top_gifters.values(), key=lambda x: x["total_gift_idr"], reverse=True)[:limit]
+                rows = [dict(r) for r in rows]
+                return {
+                    "streamer": active_streamer,
+                    "session_id": active_session_id,
+                    "stream_mode": stream_mode,
+                    "is_real_live": is_real_live_connected,
+                    "top_sultans": rows
+                }
+
         with DatabaseContext() as db:
             cur = db.execute_query("""
                 SELECT nickname, total_gift_idr, gift_count, last_gift_at
@@ -953,24 +1257,6 @@ def get_top_gifters(limit: int = Query(5, ge=1, le=20), role: str = Header("view
                 LIMIT %s;
             """, (active_session_id, limit))
             rows = [dict(r) for r in cur.fetchall()]
-
-            # Fallback jika belum masuk mart tapi ada di buffer
-            if not rows and recent_comments_buffer:
-                gift_map = {}
-                for c in recent_comments_buffer:
-                    if c.get("event_type") == "gift":
-                        nick = c.get("nickname", "Sultan_Anonim")
-                        val = c.get("gift_value_idr", 0)
-                        if nick not in gift_map:
-                            gift_map[nick] = {"nickname": nick, "total_gift_idr": 0, "gift_count": 0, "last_gift_at": c.get("event_time")}
-                        gift_map[nick]["total_gift_idr"] += val
-                        gift_map[nick]["gift_count"] += 1
-                rows = sorted(gift_map.values(), key=lambda x: x["total_gift_idr"], reverse=True)[:limit]
-
-            # Jika offline dan belum ada saweran asli, jangan tampilkan data palsu
-            if not rows:
-                rows = []
-
             return {
                 "streamer": active_streamer,
                 "session_id": active_session_id,
@@ -995,15 +1281,14 @@ class PredictionResponse(BaseModel):
 @app.post("/api/v1/ml/predict", response_model=PredictionResponse, tags=["Machine Learning"])
 def predict_comment_intent(req: PredictionRequest, role: str = Header("viewer")):
     verify_access(role, "viewer")
-    if not ml_model:
+    if not processor.model and not ml_model:
         raise HTTPException(status_code=503, detail="Model ML belum tersedia di server.")
 
     if not req.comment_text.strip():
         raise HTTPException(status_code=400, detail="Teks komentar tidak boleh kosong.")
 
     try:
-        intent = ml_model.predict([req.comment_text])[0]
-        score = ml_model.predict_proba([req.comment_text]).max() if hasattr(ml_model, "predict_proba") else 0.88
+        intent, score = processor.classify_comment_intent(req.comment_text)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Gagal melakukan inferensi: {str(e)}")
 
@@ -1012,7 +1297,7 @@ def predict_comment_intent(req: PredictionRequest, role: str = Header("viewer"))
         comment_text=req.comment_text,
         predicted_intent=intent,
         confidence_score=round(float(score), 4),
-        model_version="v1.0-tfidf-logreg",
+        model_version="v2.0-hybrid-wordchar",
         predicted_at=now_iso
     )
 
@@ -1065,14 +1350,18 @@ def update_catalog_endpoint(req: UpdateCatalogRequest, role: str = Header("viewe
     except Exception as e:
         print(f"[CATALOG SYNC ERROR] {e}")
 
-    # Sinkronisasi buffer komentar langsung di memori
-    for c in recent_comments_buffer:
-        et = c.get("extracted_etalase")
-        if et:
-            for p in req.products:
-                if p.etalase_no == et:
-                    c["matched_product_name"] = p.product_name
-                    c["matched_price_idr"] = p.price_idr
+    # Sinkronisasi buffer komentar & state demand langsung di memori
+    with _state_lock:
+        prod_map = {p.etalase_no: p for p in req.products}
+        for c in recent_comments_buffer:
+            et = c.get("extracted_etalase")
+            if et in prod_map:
+                c["matched_product_name"] = prod_map[et].product_name
+                c["matched_price_idr"] = prod_map[et].price_idr
+        for et, item in _session_product_demand.items():
+            if et in prod_map:
+                item["product_name"] = prod_map[et].product_name
+                item["price_idr"] = prod_map[et].price_idr
 
     return {
         "status": "success",
@@ -1282,26 +1571,35 @@ async def live_comments_sse(
     x_user_role: Optional[str] = Header(None, alias="X-User-Role"),
     once: bool = Query(default=False, description="Kirim 1 snapshot lalu tutup (berguna untuk smoke test)"),
 ):
-    """Server-Sent Events (SSE) stream untuk pembaruan komentar & mode live secara real-time."""
+    """Server-Sent Events (SSE) true-push stream (< 5 ms) tanpa polling sleep(1.0)."""
     verify_access(x_user_role, role, "viewer")
 
     async def event_generator():
-        last_top_id = None
-        while True:
-            top_id = recent_comments_buffer[0].get("event_id") if recent_comments_buffer else None
-            if top_id != last_top_id or once:
-                last_top_id = top_id
-                payload = {
-                    "streamer": active_streamer,
-                    "session_id": active_session_id,
-                    "stream_mode": stream_mode,
-                    "comments": recent_comments_buffer[:15],
-                }
-                yield f"event: live_update\ndata: {json.dumps(payload, default=str)}\n\n"
-            if once:
-                break
-            await asyncio.sleep(1.0)
+        initial_msg = f"event: live_update\ndata: {json.dumps(_build_sse_payload(), default=str)}\n\n"
+        yield initial_msg
+        if once:
+            return
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+        q: asyncio.Queue = asyncio.Queue(maxsize=256)
+        _sse_subscribers.add(q)
+        try:
+            while True:
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield msg
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            _sse_subscribers.discard(q)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 

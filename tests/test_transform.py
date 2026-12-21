@@ -125,3 +125,19 @@ def test_unknown_etalase_does_not_fabricate_price(processor):
     assert res["extracted_etalase"] == 99
     assert res["matched_price_idr"] is None
 
+
+def test_intent_classification_real_live_cases(processor):
+    """Regresi kasus live asli: 'mau beli' -> INTENT_BUY, 'upsize ngga kak' -> QUESTION."""
+    cases = [
+        ("Saya mau beli sepatu", "INTENT_BUY"),
+        ("saya berniat beli sepatu doom", "INTENT_BUY"),
+        ("viper upsize ngga kak", "QUESTION"),
+        ("udah masuk ga ka", "QUESTION"),
+        ("Halo kak salam dari Bandung", "CASUAL"),
+        ("Barang datang robek jahitannya ga rapi", "COMPLAINT"),
+        ("Kak kemarin bajuku dateng ada yang sobek", "COMPLAINT"),
+    ]
+    for text, expected in cases:
+        intent, score = processor.classify_comment_intent(text)
+        assert intent == expected, f"'{text}' -> {intent} (score={score}), expected {expected}"
+

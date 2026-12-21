@@ -14,11 +14,15 @@ from sklearn.model_selection import train_test_split
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.naive_bayes import MultinomialNB
+from sklearn.svm import LinearSVC
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import f1_score, precision_score, recall_score, accuracy_score
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import Pipeline, FeatureUnion
 
-# Konfigurasi MLflow & Path
+# Konfigurasi MLflow & Path (timeout singkat agar tidak hang bila server offline)
+os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "1")
+os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
 MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
 MODEL_DIR = os.path.dirname(__file__)
 MODEL_ARTIFACT_PATH = os.path.join(MODEL_DIR, "model_intent.joblib")
@@ -46,6 +50,12 @@ def get_training_dataset():
         ("Bisa kirim instan gosend gak kak mau beli sekarang", "INTENT_BUY"),
         ("Kak nomor 3 ada promo beli 2 gratis 1?", "INTENT_BUY"),
         ("Mau order no 2 kak ukuran L", "INTENT_BUY"),
+        ("Saya mau beli sepatu", "INTENT_BUY"),
+        ("saya berniat beli sepatu doom", "INTENT_BUY"),
+        ("kak mau beli baju no 2", "INTENT_BUY"),
+        ("mau beli sekarang kak", "INTENT_BUY"),
+        ("aku mau order sepatu ini min", "INTENT_BUY"),
+        ("keep satu dong kak", "INTENT_BUY"),
 
         # QUESTION
         ("Kemeja flanel no 1 bahannya tebel atau tipis kak?", "QUESTION"),
@@ -56,6 +66,11 @@ def get_training_dataset():
         ("Dress no 5 ada resleting belakang atau depan?", "QUESTION"),
         ("Warna aslinya lebih gelap atau terang kak?", "QUESTION"),
         ("Kancingnya hidup atau variasi aja min?", "QUESTION"),
+        ("viper upsize ngga kak", "QUESTION"),
+        ("size 42 ready ga kak", "QUESTION"),
+        ("sepatu ini true to size atau upsize kak", "QUESTION"),
+        ("udah masuk ga ka", "QUESTION"),
+        ("insole size 40 berapa cm min", "QUESTION"),
 
         # CASUAL
         ("Halo kak salam dari Medan", "CASUAL"),
@@ -66,6 +81,7 @@ def get_training_dataset():
         ("Lucu banget bajunya", "CASUAL"),
         ("Hadir kak", "CASUAL"),
         ("Bantu tap tap layar ya temen temen", "CASUAL"),
+        ("aku uda dapet promo kaa", "CASUAL"),
 
         # COMPLAINT
         ("Kak pesanan kemarin kok belum dikirim ya kecewa banget", "COMPLAINT"),
@@ -97,9 +113,17 @@ def get_training_dataset():
     df = df.drop_duplicates(subset=["_norm"]).drop(columns=["_norm"]).reset_index(drop=True)
     return df
 
-def train_and_evaluate(experiment_name="Baseline_LogisticRegression", promote_only_if_better: bool = True):
+def build_word_char_features() -> FeatureUnion:
+    """Menggabungkan Word N-Gram (1-2) dan Character Subword N-Gram (char_wb 3-5)."""
+    return FeatureUnion([
+        ("word", TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)),
+        ("char", TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True, min_df=2)),
+    ])
+
+
+def train_and_evaluate(experiment_name="WordChar_Hybrid_Benchmark", promote_only_if_better: bool = True):
     """
-    Melatih model dengan MLflow tracking untuk membandingkan 3 eksperimen (F-11)
+    Melatih model dengan MLflow tracking untuk membandingkan 4 eksperimen (F-11)
     menggunakan kombinasi dataset kurasi + data Batch Harvester TikTok.
     """
     df = get_training_dataset()
@@ -113,17 +137,24 @@ def train_and_evaluate(experiment_name="Baseline_LogisticRegression", promote_on
     )
 
     models_to_test = {
-        "exp_1_logistic_regression": Pipeline([
-            ("tfidf", TfidfVectorizer(ngram_range=(1, 2))),
-            ("clf", LogisticRegression(random_state=42, max_iter=300, class_weight="balanced"))
+        "exp_1_word_char_logreg": Pipeline([
+            ("tfidf", build_word_char_features()),
+            ("clf", LogisticRegression(C=3.0, random_state=42, max_iter=500, class_weight="balanced"))
         ]),
-        "exp_2_multinomial_nb": Pipeline([
+        "exp_2_word_char_calibrated_svm": Pipeline([
+            ("tfidf", build_word_char_features()),
+            ("clf", CalibratedClassifierCV(
+                LinearSVC(C=1.0, class_weight="balanced", random_state=42),
+                cv=3
+            ))
+        ]),
+        "exp_3_multinomial_nb": Pipeline([
             ("tfidf", TfidfVectorizer(ngram_range=(1, 2))),
             ("clf", MultinomialNB(alpha=0.5))
         ]),
-        "exp_3_random_forest": Pipeline([
+        "exp_4_random_forest": Pipeline([
             ("tfidf", TfidfVectorizer(ngram_range=(1, 2))),
-            ("clf", RandomForestClassifier(n_estimators=40, n_jobs=-1, random_state=42, class_weight="balanced"))
+            ("clf", RandomForestClassifier(n_estimators=40, n_jobs=1, random_state=42, class_weight="balanced"))
         ])
     }
 
@@ -169,7 +200,8 @@ def train_and_evaluate(experiment_name="Baseline_LogisticRegression", promote_on
         except Exception as e:
             print(f" [MLflow Server Offline - Lewati remote logging]: {e}")
 
-        if f1 >= best_f1:
+        # Preferensi kecepatan model linear bila F1 seri / beda tipis (<= 0.002)
+        if best_pipeline is None or f1 > best_f1 + 0.002:
             best_f1 = f1
             best_acc = acc
             best_pipeline = pipeline

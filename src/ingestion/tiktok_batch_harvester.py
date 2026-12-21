@@ -89,8 +89,8 @@ def auto_label_intent(comment_text: str) -> tuple[str, float]:
     t = str(comment_text).lower().strip()
 
     complaint_patterns = [
-        r"\b(kecewa|rusak|robek|penipu|palsu|bohong|cacat|pecah|bocor|retur|lelet)\b",
-        r"(belum dikirim|ga dikirim|gak dikirim|lama banget|ga dibalas|gak dibalas|jelek banget)",
+        r"\b(kecewa|rusak|robek|sobek|penipu|palsu|bohong|cacat|pecah|bocor|retur|lelet|kotor|luntur|reject|riject|macet|putus|lepas|nyasar|nyangkut|pudar|kadaluarsa|expired|molor|dirugikan)\b",
+        r"(belum dikirim|ga dikirim|gak dikirim|lama banget|ga dibalas|gak dibalas|jelek banget|tidak sesuai|ga sesuai|gak sesuai|ngga sesuai|nggak sesuai|beda warna|beda ukuran|beda model)",
     ]
     for pat in complaint_patterns:
         if re.search(pat, t):
@@ -108,9 +108,10 @@ def auto_label_intent(comment_text: str) -> tuple[str, float]:
 
     question_patterns = [
         r"\?",
-        r"\b(ukuran|size|bb|tb|muat|bahan|warna|shade|varian|cocok|aman|bumil|busui|ori)\b",
+        r"\b(ukuran|size|upsize|downsize|insole|outsole|true to size|bb|tb|muat|bahan|warna|shade|varian|cocok|aman|bumil|busui|ori)\b",
         r"\b(kirim dari|berapa hari|tahan berapa|spesifikasi|ongkir|tebel|tipis|nerawang)\b",
         r"\b(spill|sepil|no|nomor|etalase|eta)\b",
+        r"\b(ngga|nggak|ga|gak|gk|tidak|ada|bisa|muat|ready|upsize|downsize)\s+(kak|ka|kk|ks|min|bang|bng|host)\b",
     ]
     for pat in question_patterns:
         if re.search(pat, t):

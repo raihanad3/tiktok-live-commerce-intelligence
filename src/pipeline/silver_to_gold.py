@@ -37,11 +37,15 @@ import time
 
 IS_POSTGRES_AVAILABLE = None
 _POSTGRES_LAST_CHECK = 0.0
+_GOLD_TABLES_INITIALIZED: set[str] = set()
 
 
 def _open_sqlite_conn():
     conn = sqlite3.connect(SQLITE_DB_PATH, timeout=10.0)
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
     return conn
 
 
@@ -214,6 +218,173 @@ def init_gold_tables(conn, db_type="SQLITE"):
         """)
 
     conn.commit()
+
+def upsert_session_gold_snapshot(snapshot: dict) -> None:
+    """Upsert inkremental satu sesi aktif dalam 1 transaksi singkat (tanpa scan seluruh Parquet)."""
+    if not snapshot or not snapshot.get("session_id"):
+        return
+
+    session_id = str(snapshot["session_id"])
+    streamer = str(snapshot.get("streamer") or "unknown")
+    summary = snapshot.get("summary") or {}
+    product_demand = snapshot.get("product_demand") or []
+    top_gifters = snapshot.get("top_gifters") or []
+    new_predictions = snapshot.get("new_predictions") or []
+    now_str = datetime.now(timezone.utc).isoformat()
+
+    conn, db_type = get_db_connection()
+    try:
+        if db_type not in _GOLD_TABLES_INITIALIZED:
+            init_gold_tables(conn, db_type)
+            _GOLD_TABLES_INITIALIZED.add(db_type)
+        cur = conn.cursor()
+
+        if db_type == "POSTGRES":
+            cur.execute("""
+                INSERT INTO mart_live_summary (session_id, streamer, total_comments, total_gift_revenue_idr, purchase_intent_count, question_count, complaint_count, last_updated)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (session_id) DO UPDATE SET
+                    streamer = EXCLUDED.streamer,
+                    total_comments = EXCLUDED.total_comments,
+                    total_gift_revenue_idr = EXCLUDED.total_gift_revenue_idr,
+                    purchase_intent_count = EXCLUDED.purchase_intent_count,
+                    question_count = EXCLUDED.question_count,
+                    complaint_count = EXCLUDED.complaint_count,
+                    last_updated = NOW();
+            """, (
+                session_id, streamer,
+                int(summary.get("total_comments", 0)),
+                int(summary.get("total_gift_revenue_idr", 0)),
+                int(summary.get("purchase_intent_count", 0)),
+                int(summary.get("question_count", 0)),
+                int(summary.get("complaint_count", 0)),
+            ))
+            for item in product_demand:
+                cur.execute("""
+                    INSERT INTO mart_product_demand (session_id, streamer, etalase_no, product_name, price_idr, request_count, high_intent_count, last_requested_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (session_id, etalase_no) DO UPDATE SET
+                        product_name = EXCLUDED.product_name,
+                        price_idr = EXCLUDED.price_idr,
+                        request_count = EXCLUDED.request_count,
+                        high_intent_count = EXCLUDED.high_intent_count,
+                        last_requested_at = EXCLUDED.last_requested_at;
+                """, (
+                    session_id, streamer,
+                    int(item["etalase_no"]),
+                    str(item.get("product_name") or f"Etalase #{item['etalase_no']}"),
+                    int(item.get("price_idr") or 0),
+                    int(item.get("request_count", 0)),
+                    int(item.get("high_intent_count", 0)),
+                    str(item.get("last_requested_at") or now_str),
+                ))
+            for g in top_gifters:
+                cur.execute("""
+                    INSERT INTO mart_top_gifters (session_id, streamer, user_id, nickname, total_gift_idr, gift_count, last_gift_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (session_id, user_id) DO UPDATE SET
+                        nickname = EXCLUDED.nickname,
+                        total_gift_idr = EXCLUDED.total_gift_idr,
+                        gift_count = EXCLUDED.gift_count,
+                        last_gift_at = EXCLUDED.last_gift_at;
+                """, (
+                    session_id, streamer,
+                    str(g.get("user_id") or g.get("nickname") or "unknown"),
+                    str(g.get("nickname") or "Sultan_Live"),
+                    int(g.get("total_gift_idr", 0)),
+                    int(g.get("gift_count", 0)),
+                    str(g.get("last_gift_at") or now_str),
+                ))
+            for p in new_predictions:
+                eid = str(p.get("event_id") or "")
+                if not eid:
+                    continue
+                cur.execute("""
+                    INSERT INTO ml_predictions (event_id, session_id, streamer, comment_text, predicted_intent, confidence_score, extracted_etalase, event_time)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (event_id) DO NOTHING;
+                """, (
+                    eid, session_id, streamer,
+                    p.get("comment_text"), p.get("ml_intent"),
+                    float(p.get("ml_confidence_score") or 0.0),
+                    int(p["extracted_etalase"]) if p.get("extracted_etalase") is not None else None,
+                    p.get("event_time"),
+                ))
+        else:
+            cur.execute("""
+                INSERT INTO mart_live_summary (session_id, streamer, total_comments, total_gift_revenue_idr, purchase_intent_count, question_count, complaint_count, last_updated)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (session_id) DO UPDATE SET
+                    streamer = excluded.streamer,
+                    total_comments = excluded.total_comments,
+                    total_gift_revenue_idr = excluded.total_gift_revenue_idr,
+                    purchase_intent_count = excluded.purchase_intent_count,
+                    question_count = excluded.question_count,
+                    complaint_count = excluded.complaint_count,
+                    last_updated = excluded.last_updated;
+            """, (
+                session_id, streamer,
+                int(summary.get("total_comments", 0)),
+                int(summary.get("total_gift_revenue_idr", 0)),
+                int(summary.get("purchase_intent_count", 0)),
+                int(summary.get("question_count", 0)),
+                int(summary.get("complaint_count", 0)),
+                now_str,
+            ))
+            for item in product_demand:
+                cur.execute("""
+                    INSERT INTO mart_product_demand (session_id, streamer, etalase_no, product_name, price_idr, request_count, high_intent_count, last_requested_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (session_id, etalase_no) DO UPDATE SET
+                        product_name = excluded.product_name,
+                        price_idr = excluded.price_idr,
+                        request_count = excluded.request_count,
+                        high_intent_count = excluded.high_intent_count,
+                        last_requested_at = excluded.last_requested_at;
+                """, (
+                    session_id, streamer,
+                    int(item["etalase_no"]),
+                    str(item.get("product_name") or f"Etalase #{item['etalase_no']}"),
+                    int(item.get("price_idr") or 0),
+                    int(item.get("request_count", 0)),
+                    int(item.get("high_intent_count", 0)),
+                    str(item.get("last_requested_at") or now_str),
+                ))
+            for g in top_gifters:
+                cur.execute("""
+                    INSERT INTO mart_top_gifters (session_id, streamer, user_id, nickname, total_gift_idr, gift_count, last_gift_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (session_id, user_id) DO UPDATE SET
+                        nickname = excluded.nickname,
+                        total_gift_idr = excluded.total_gift_idr,
+                        gift_count = excluded.gift_count,
+                        last_gift_at = excluded.last_gift_at;
+                """, (
+                    session_id, streamer,
+                    str(g.get("user_id") or g.get("nickname") or "unknown"),
+                    str(g.get("nickname") or "Sultan_Live"),
+                    int(g.get("total_gift_idr", 0)),
+                    int(g.get("gift_count", 0)),
+                    str(g.get("last_gift_at") or now_str),
+                ))
+            for p in new_predictions:
+                eid = str(p.get("event_id") or "")
+                if not eid:
+                    continue
+                cur.execute("""
+                    INSERT OR IGNORE INTO ml_predictions (event_id, session_id, streamer, comment_text, predicted_intent, confidence_score, extracted_etalase, event_time)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """, (
+                    eid, session_id, streamer,
+                    p.get("comment_text"), p.get("ml_intent"),
+                    float(p.get("ml_confidence_score") or 0.0),
+                    int(p["extracted_etalase"]) if p.get("extracted_etalase") is not None else None,
+                    p.get("event_time"),
+                ))
+        conn.commit()
+    finally:
+        conn.close()
+
 
 def aggregate_silver_to_gold():
     """Membaca file Parquet Silver (termasuk partisi bersarang) dan mengupdate Marts di Database."""

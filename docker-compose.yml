@@ -1,5 +1,3 @@
-version: '3.8'
-
 networks:
   tikpulse_network:
     driver: bridge
@@ -58,8 +56,9 @@ services:
   # 2. LAKEHOUSE STORAGE (MinIO / S3)
   # ==========================================
   minio:
-    image: minio/minio:RELEASE.2024-05-10T01-41-38Z
+    image: cgr.dev/chainguard/minio:latest
     container_name: tikpulse_minio
+    user: "0:0"
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio_admin}
@@ -71,11 +70,6 @@ services:
       - minio_data:/data
     networks:
       - tikpulse_network
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:9000/minio/health/live || exit 1"]
-      interval: 15s
-      timeout: 10s
-      retries: 5
     restart: unless-stopped
     deploy:
       resources:
@@ -85,20 +79,16 @@ services:
 
   # MinIO Bucket Auto-Creator
   minio-init:
-    image: minio/mc:latest
+    image: cgr.dev/chainguard/minio-client:latest
     container_name: tikpulse_minio_init
     depends_on:
-      minio:
-        condition: service_healthy
+      - minio
     networks:
       - tikpulse_network
-    entrypoint: >
-      /bin/sh -c "
-      /usr/bin/mc alias set myminio http://minio:9000 ${MINIO_ROOT_USER:-minio_admin} ${MINIO_ROOT_PASSWORD:-minio_secure_password_2026};
-      /usr/bin/mc mb myminio/${MINIO_BUCKET_NAME:-tikpulse-lakehouse} || true;
-      /usr/bin/mc anonymous set none myminio/${MINIO_BUCKET_NAME:-tikpulse-lakehouse};
-      exit 0;
-      "
+    environment:
+      MC_HOST_myminio: "http://${MINIO_ROOT_USER:-minio_admin}:${MINIO_ROOT_PASSWORD:-minio_secure_password_2026}@minio:9000"
+    command: ["mb", "--ignore-existing", "myminio/${MINIO_BUCKET_NAME:-tikpulse-lakehouse}"]
+    restart: on-failure
 
   # ==========================================
   # 3. RELATIONAL & SERVING MART (PostgreSQL)

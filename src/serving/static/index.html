@@ -87,6 +87,7 @@
                 <span id="modeDot" class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
                 <span id="modeText">🟡 DEMO REPLAYER</span>
               </span>
+              <span id="latencyBadge" class="text-[10px] bg-cyan-500/15 text-cyan-300 font-semibold px-2 py-0.5 rounded-full border border-cyan-500/30">⚡ SSE</span>
             </div>
             <p class="text-xs text-slate-400">Ketik username akun atau klik pilihan toko di bawah ini</p>
           </div>
@@ -564,8 +565,9 @@
           }
 
           // Bersihkan chat feed dan reset memori komentar
-          document.getElementById('liveChatBox').innerHTML = '<div class="text-xs text-slate-500 text-center py-4">Memulai pemantauan toko ' + resJson.streamer + '...</div>';
+          document.getElementById('liveChatBox').innerHTML = '<div class="text-xs text-slate-500 text-center py-4">Memulai pemantauan toko ' + escapeHtml(resJson.streamer) + '...</div>';
           seenCommentIds.clear();
+          pendingChatQueue = [];
 
           // Reset sementara chart dan tabel
           if (demandChartInstance) {
@@ -596,83 +598,333 @@
       }
     }
 
-    async function refreshData() {
-      try {
-        // 1. Fetch Summary
-        const resSum = await fetch('/api/v1/live/summary', {
-          headers: { 'X-User-Role': 'viewer' }
-        });
-        if (resSum.ok) {
-          const jsonSum = await resSum.json();
-          if (jsonSum.data) {
-            const d = jsonSum.data;
-            document.getElementById('totalComments').innerText = (d.total_comments || 0).toLocaleString();
-            document.getElementById('totalGift').innerText = 'Rp ' + (d.total_gift_revenue_idr || 0).toLocaleString();
-            document.getElementById('intentBuyCount').innerText = (d.purchase_intent_count || 0).toLocaleString();
+    let liveEventSource = null;
+    let pendingChatQueue = [];
+    let rafScheduled = false;
+    let lastChartUpdateTs = 0;
+    let lastSecondaryRefreshTs = 0;
 
-            if (d.streamer) {
-              document.getElementById('activeStoreBadge').innerText = `Aktif: ${d.streamer}`;
-              if (document.activeElement !== document.getElementById('targetUsername')) {
-                document.getElementById('targetUsername').value = d.streamer.replace('@', '');
-              }
-            }
-            if (d.session_id) {
-              currentActiveSessionId = d.session_id;
-            }
-            if (d.niche) {
-              document.getElementById('nicheBadge').innerText = d.niche.toUpperCase();
-            }
+    function escapeHtml(str) {
+      return String(str || '').replace(/[&<>"']/g, s => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[s]));
+    }
 
-            // Update Stream Mode Badge (Real-Time Scraping vs Offline vs Demo)
-            const mode = jsonSum.stream_mode || (d && d.stream_mode) || (jsonSum.is_real_live ? 'REALTIME_TIKTOK_LIVE' : 'OFFLINE');
-            const isReal = (mode === 'REALTIME_TIKTOK_LIVE');
-            const isSim = (mode === 'SIMULATION_FALLBACK');
-            const isOffline = (mode === 'OFFLINE');
+    function buildChatElement(c) {
+      const item = document.createElement('div');
+      item.className = "p-2.5 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-start justify-between gap-2 text-xs transition";
 
-            const modeBadge = document.getElementById('streamModeBadge');
-            const modeDot = document.getElementById('modeDot');
-            const modeText = document.getElementById('modeText');
-            const chatLabel = document.getElementById('chatSourceLabel');
-
-            if (modeBadge && modeDot && modeText) {
-              if (isReal) {
-                modeBadge.className = "text-[10px] bg-emerald-500/20 text-emerald-300 font-bold px-2.5 py-0.5 rounded-full border border-emerald-500/30 flex items-center space-x-1.5 shadow-sm shadow-emerald-500/20";
-                modeDot.className = "w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping";
-                modeText.innerText = "🟢 REAL-TIME TIKTOK LIVE";
-                if (chatLabel) chatLabel.innerText = "Live Penonton Asli TikTok";
-              } else if (isSim) {
-                modeBadge.className = "text-[10px] bg-amber-500/20 text-amber-300 font-bold px-2.5 py-0.5 rounded-full border border-amber-500/30 flex items-center space-x-1.5";
-                modeDot.className = "w-1.5 h-1.5 rounded-full bg-amber-400";
-                modeText.innerText = "🟡 MODE SIMULASI DEMO";
-                if (chatLabel) chatLabel.innerText = "Simulasi Demo Niche";
-              } else {
-                modeBadge.className = "text-[10px] bg-rose-500/20 text-rose-300 font-bold px-2.5 py-0.5 rounded-full border border-rose-500/30 flex items-center space-x-1.5";
-                modeDot.className = "w-1.5 h-1.5 rounded-full bg-rose-500";
-                modeText.innerText = "🔴 TOKO SEDANG TIDAK LIVE";
-                if (chatLabel) chatLabel.innerText = "Status: Toko Offline";
-              }
-            }
-
-            const buy = d.purchase_intent_count || 0;
-            const q = d.question_count || 0;
-            const c = d.complaint_count || 0;
-            const total = buy + q + c;
-
-            if (sentimentChartInstance) {
-              sentimentChartInstance.data.datasets[0].data = total > 0 ? [buy, q, c] : [1, 0, 0];
-              sentimentChartInstance.update();
-
-              document.getElementById('pctBuy').innerText = total > 0 ? Math.round((buy / total) * 100) + '%' : '0%';
-              document.getElementById('pctQuest').innerText = total > 0 ? Math.round((q / total) * 100) + '%' : '0%';
-              document.getElementById('pctComp').innerText = total > 0 ? Math.round((c / total) * 100) + '%' : '0%';
-            }
-          }
+      if (c.event_type === 'gift') {
+        item.className += " border-amber-500/40 bg-amber-950/20";
+        item.innerHTML = `
+          <div class="flex items-center space-x-2">
+            <span class="text-base">🎁</span>
+            <div>
+              <span class="font-bold text-amber-300">${escapeHtml(c.nickname)}</span>
+              <span class="text-slate-300"> menyawer Gift <strong>${escapeHtml(c.gift_name)}</strong></span>
+            </div>
+          </div>
+          <span class="font-extrabold text-emerald-400 shrink-0">+Rp ${Number(c.gift_value_idr || 5000).toLocaleString()}</span>
+        `;
+      } else {
+        let badgeColor = "bg-slate-700 text-slate-300";
+        let badgeText = "CASUAL";
+        if (c.ml_intent === "INTENT_BUY") {
+          badgeColor = "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-bold";
+          badgeText = "🛍️ NIAT BELI";
+        } else if (c.ml_intent === "QUESTION") {
+          badgeColor = "bg-blue-500/20 text-blue-400 border border-blue-500/30";
+          badgeText = "❓ TANYA";
+        } else if (c.ml_intent === "COMPLAINT") {
+          badgeColor = "bg-rose-500/20 text-rose-400 border border-rose-500/30 font-bold";
+          badgeText = "⚠️ KOMPLAIN";
         }
 
-        // 2. Fetch Live Comments Waterfall Feed
-        const resComments = await fetch('/api/v1/live/comments', {
-          headers: { 'X-User-Role': 'viewer' }
+        const etalaseBadge = c.extracted_etalase
+          ? `<span class="bg-pink-500/20 text-pink-300 px-1.5 py-0.5 rounded text-[10px] font-bold">#${escapeHtml(c.extracted_etalase)}</span>`
+          : '';
+
+        item.innerHTML = `
+          <div class="space-y-1 flex-1">
+            <div class="flex items-center space-x-2">
+              <span class="font-bold text-white">${escapeHtml(c.nickname)}</span>
+              ${etalaseBadge}
+              <span class="text-[10px] px-1.5 py-0.5 rounded ${badgeColor}">${badgeText}</span>
+            </div>
+            <p class="text-slate-300">${escapeHtml(c.comment_text)}</p>
+          </div>
+        `;
+      }
+      return item;
+    }
+
+    function enqueueIncomingComments(comments) {
+      if (!comments || comments.length === 0) return;
+      for (let i = comments.length - 1; i >= 0; i--) {
+        const c = comments[i];
+        if (!c || !c.event_id || seenCommentIds.has(c.event_id)) continue;
+        seenCommentIds.add(c.event_id);
+        pendingChatQueue.push(c);
+      }
+      if (pendingChatQueue.length > 0 && !rafScheduled) {
+        rafScheduled = true;
+        requestAnimationFrame(flushChatQueue);
+      }
+    }
+
+    function flushChatQueue() {
+      rafScheduled = false;
+      const chatBox = document.getElementById('liveChatBox');
+      if (!chatBox || pendingChatQueue.length === 0) return;
+
+      // Bersihkan placeholder kosong/offline saat chat asli masuk
+      if (chatBox.children.length === 1 && !chatBox.firstElementChild.classList.contains('bg-slate-800/60')) {
+        chatBox.innerHTML = '';
+      }
+
+      const batch = pendingChatQueue;
+      pendingChatQueue = [];
+      const frag = document.createDocumentFragment();
+      for (let i = batch.length - 1; i >= 0; i--) {
+        frag.appendChild(buildChatElement(batch[i]));
+      }
+      chatBox.insertBefore(frag, chatBox.firstChild);
+
+      while (chatBox.children.length > 40) {
+        chatBox.removeChild(chatBox.lastChild);
+      }
+    }
+
+    function applySummaryToUI(d, streamMeta = {}) {
+      if (!d) return;
+      document.getElementById('totalComments').innerText = (d.total_comments || 0).toLocaleString();
+      document.getElementById('totalGift').innerText = 'Rp ' + (d.total_gift_revenue_idr || 0).toLocaleString();
+      document.getElementById('intentBuyCount').innerText = (d.purchase_intent_count || 0).toLocaleString();
+
+      if (d.streamer) {
+        document.getElementById('activeStoreBadge').innerText = `Aktif: ${d.streamer}`;
+        if (document.activeElement !== document.getElementById('targetUsername')) {
+          document.getElementById('targetUsername').value = d.streamer.replace('@', '');
+        }
+      }
+      if (d.session_id) {
+        currentActiveSessionId = d.session_id;
+      }
+      if (d.niche) {
+        document.getElementById('nicheBadge').innerText = d.niche.toUpperCase();
+      }
+
+      const mode = streamMeta.stream_mode || d.stream_mode || (streamMeta.is_real_live ? 'REALTIME_TIKTOK_LIVE' : 'OFFLINE');
+      const isReal = (mode === 'REALTIME_TIKTOK_LIVE');
+      const isSim = (mode === 'SIMULATION_FALLBACK');
+      const modeBadge = document.getElementById('streamModeBadge');
+      const modeDot = document.getElementById('modeDot');
+      const modeText = document.getElementById('modeText');
+      const chatLabel = document.getElementById('chatSourceLabel');
+
+      if (modeBadge && modeDot && modeText) {
+        if (isReal) {
+          modeBadge.className = "text-[10px] bg-emerald-500/20 text-emerald-300 font-bold px-2.5 py-0.5 rounded-full border border-emerald-500/30 flex items-center space-x-1.5 shadow-sm shadow-emerald-500/20";
+          modeDot.className = "w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping";
+          modeText.innerText = "🟢 REAL-TIME TIKTOK LIVE";
+          if (chatLabel) chatLabel.innerText = "Live Penonton Asli TikTok";
+        } else if (isSim) {
+          modeBadge.className = "text-[10px] bg-amber-500/20 text-amber-300 font-bold px-2.5 py-0.5 rounded-full border border-amber-500/30 flex items-center space-x-1.5";
+          modeDot.className = "w-1.5 h-1.5 rounded-full bg-amber-400";
+          modeText.innerText = "🟡 MODE SIMULASI DEMO";
+          if (chatLabel) chatLabel.innerText = "Simulasi Demo Niche";
+        } else {
+          modeBadge.className = "text-[10px] bg-rose-500/20 text-rose-300 font-bold px-2.5 py-0.5 rounded-full border border-rose-500/30 flex items-center space-x-1.5";
+          modeDot.className = "w-1.5 h-1.5 rounded-full bg-rose-500";
+          modeText.innerText = "🔴 TOKO SEDANG TIDAK LIVE";
+          if (chatLabel) chatLabel.innerText = "Status: Toko Offline";
+        }
+      }
+
+      const latBadge = document.getElementById('latencyBadge');
+      if (latBadge && typeof d.last_latency_ms === 'number' && d.last_latency_ms > 0) {
+        latBadge.innerText = `⚡ SSE • ${d.last_latency_ms.toFixed(1)} ms`;
+      }
+
+      const buy = d.purchase_intent_count || 0;
+      const q = d.question_count || 0;
+      const c = d.complaint_count || 0;
+      const total = buy + q + c;
+      const now = performance.now();
+      if (sentimentChartInstance && (now - lastChartUpdateTs > 250)) {
+        lastChartUpdateTs = now;
+        sentimentChartInstance.data.datasets[0].data = total > 0 ? [buy, q, c] : [1, 0, 0];
+        sentimentChartInstance.update('none');
+      }
+      document.getElementById('pctBuy').innerText = total > 0 ? Math.round((buy / total) * 100) + '%' : '0%';
+      document.getElementById('pctQuest').innerText = total > 0 ? Math.round((q / total) * 100) + '%' : '0%';
+      document.getElementById('pctComp').innerText = total > 0 ? Math.round((c / total) * 100) + '%' : '0%';
+    }
+
+    function connectLiveSSE() {
+      if (liveEventSource) {
+        liveEventSource.close();
+        liveEventSource = null;
+      }
+      const latBadge = document.getElementById('latencyBadge');
+      try {
+        liveEventSource = new EventSource('/api/v1/live/stream');
+        liveEventSource.addEventListener('open', () => {
+          if (latBadge) latBadge.innerText = '⚡ SSE Live';
         });
+        liveEventSource.addEventListener('live_update', (ev) => {
+          try {
+            const payload = JSON.parse(ev.data);
+            if (payload.summary) {
+              applySummaryToUI(payload.summary, payload);
+            }
+            if (payload.event) {
+              enqueueIncomingComments([payload.event]);
+              const evType = payload.event.event_type;
+              const hasEtalase = payload.event.extracted_etalase !== null && payload.event.extracted_etalase !== undefined;
+              const now = performance.now();
+              if ((evType === 'gift' || hasEtalase) && (now - lastSecondaryRefreshTs > 1500)) {
+                lastSecondaryRefreshTs = now;
+                refreshSecondaryPanels();
+              }
+            } else if (payload.comments && payload.comments.length > 0) {
+              enqueueIncomingComments(payload.comments);
+            }
+          } catch (parseErr) {
+            console.warn('SSE parse error:', parseErr);
+          }
+        });
+        liveEventSource.onerror = () => {
+          if (latBadge) latBadge.innerText = '🔄 Reconnecting...';
+          if (liveEventSource) {
+            liveEventSource.close();
+            liveEventSource = null;
+          }
+          setTimeout(connectLiveSSE, 2000);
+        };
+      } catch (e) {
+        if (latBadge) latBadge.innerText = '⏱ Polling';
+      }
+    }
+
+    async function refreshSecondaryPanels() {
+      try {
+        const headers = { 'X-User-Role': 'viewer' };
+        const [resProd, resGifts] = await Promise.all([
+          fetch('/api/v1/products/demand?limit=5', { headers }),
+          fetch('/api/v1/gifters/leaderboard?limit=3', { headers }),
+        ]);
+        if (resProd.ok) renderProductDemand(await resProd.json());
+        if (resGifts.ok) renderTopGifters(await resGifts.json());
+      } catch (err) {
+        console.warn('Gagal memuat panel sekunder:', err);
+      }
+    }
+
+    function renderProductDemand(jsonProd) {
+      if (jsonProd.session_id && currentActiveSessionId && jsonProd.session_id !== currentActiveSessionId) {
+        return;
+      }
+      const rows = jsonProd.leaderboard || [];
+      const tbody = document.getElementById('productTableBody');
+      if (rows.length > 0) {
+        tbody.innerHTML = '';
+        const frag = document.createDocumentFragment();
+        rows.forEach((p) => {
+          const tr = document.createElement('tr');
+          tr.className = 'hover:bg-slate-800/40 transition border-b border-slate-800/40';
+          tr.innerHTML = `
+            <td class="py-3 px-2 font-bold text-pink-400">#${p.etalase_no}</td>
+            <td class="py-3 px-2 font-medium text-white">${escapeHtml(p.product_name)}</td>
+            <td class="py-3 px-2 text-right text-slate-300">Rp ${Number(p.price_idr).toLocaleString()}</td>
+            <td class="py-3 px-2 text-center font-bold text-amber-400">${p.request_count}x</td>
+            <td class="py-3 px-2 text-center text-emerald-400 font-semibold">${p.high_intent_count}</td>
+          `;
+          frag.appendChild(tr);
+        });
+        tbody.appendChild(frag);
+
+        if (demandChartInstance) {
+          demandChartInstance.data.labels = rows.map(r => `#${r.etalase_no} ${r.product_name.length > 15 ? r.product_name.slice(0, 15) + '..' : r.product_name}`);
+          demandChartInstance.data.datasets[0].data = rows.map(r => r.request_count);
+          demandChartInstance.data.datasets[1].data = rows.map(r => r.high_intent_count);
+          demandChartInstance.update('none');
+        }
+
+        const topProd = rows[0];
+        const isOffline = (!jsonProd.is_real_live && !jsonProd.is_simulation_enabled);
+        if (isOffline && rows.every(r => (r.request_count || 0) === 0)) {
+          document.getElementById('topEtalaseBadge').innerText = 'Status Siaran';
+          document.getElementById('topEtalaseName').innerText = 'Toko Sedang Offline';
+          document.getElementById('copilotAdvice').innerHTML = `
+            🔴 <strong>Toko sedang tidak live.</strong> Sistem TikPulse dalam posisi standby memantau siaran <strong>${escapeHtml(jsonProd.streamer || '')}</strong>. 
+            Rekomendasi etalase akan otomatis memprioritaskan produk paling diminati seketika siaran langsung dimulai.
+          `;
+        } else if (topProd && topProd.request_count > 0) {
+          document.getElementById('topEtalaseBadge').innerText = `Etalase #${topProd.etalase_no}`;
+          document.getElementById('topEtalaseName').innerText = topProd.product_name;
+          document.getElementById('copilotAdvice').innerHTML = `
+            Host disarankan segera mempromosikan <strong>Etalase #${topProd.etalase_no} (${escapeHtml(topProd.product_name)})</strong>! 
+            Produk ini sedang mendominasi dengan <strong>${topProd.request_count} permintaan</strong> dan ${topProd.high_intent_count} calon pembeli siap checkout.
+          `;
+        } else {
+          document.getElementById('topEtalaseBadge').innerText = 'Katalog Siap';
+          document.getElementById('topEtalaseName').innerText = topProd ? topProd.product_name : 'Menunggu Siaran';
+          document.getElementById('copilotAdvice').innerHTML = `
+            Katalog produk toko telah tersinkronisasi. Rekomendasi promosi akan muncul otomatis setelah ada komentar penonton di siaran live.
+          `;
+        }
+      }
+    }
+
+    function renderTopGifters(jsonGifts) {
+      const sultans = jsonGifts.top_sultans || [];
+      const divGifts = document.getElementById('giftersList');
+      if (sultans.length > 0) {
+        divGifts.innerHTML = '';
+        const frag = document.createDocumentFragment();
+        sultans.forEach((s, idx) => {
+          const medal = idx === 0 ? '🥇' : idx === 1 ? '🥈' : '🥉';
+          const item = document.createElement('div');
+          item.className = 'flex items-center justify-between p-2.5 rounded-xl bg-slate-800/50 border border-slate-700/50';
+          item.innerHTML = `
+            <div class="flex items-center space-x-2.5">
+              <span class="text-base">${medal}</span>
+              <div>
+                <h4 class="text-xs font-bold text-white">${escapeHtml(s.nickname)}</h4>
+                <span class="text-[10px] text-slate-400">${s.gift_count} kali sawer</span>
+              </div>
+            </div>
+            <span class="text-xs font-extrabold text-emerald-400">Rp ${Number(s.total_gift_idr).toLocaleString()}</span>
+          `;
+          frag.appendChild(item);
+        });
+        divGifts.appendChild(frag);
+      } else {
+        divGifts.innerHTML = `
+          <div class="p-5 text-center text-xs text-slate-400 bg-slate-800/30 rounded-xl border border-slate-700/40">
+            <span>🎁 Belum ada saweran gift di sesi live ini.</span>
+          </div>
+        `;
+      }
+    }
+
+    async function refreshData() {
+      try {
+        const headers = { 'X-User-Role': 'viewer' };
+        const [resSum, resComments, resProd, resGifts, resBench] = await Promise.all([
+          fetch('/api/v1/live/summary', { headers }),
+          fetch('/api/v1/live/comments', { headers }),
+          fetch('/api/v1/products/demand?limit=5', { headers }),
+          fetch('/api/v1/gifters/leaderboard?limit=3', { headers }),
+          fetch('/api/v1/benchmark/niche', { headers }),
+        ]);
+
+        if (resSum.ok) {
+          const jsonSum = await resSum.json();
+          if (jsonSum.data) applySummaryToUI(jsonSum.data, jsonSum);
+        }
+
         if (resComments.ok) {
           const jsonComments = await resComments.json();
           if (jsonComments.session_id && currentActiveSessionId && jsonComments.session_id !== currentActiveSessionId) {
@@ -680,68 +932,9 @@
           }
           const comments = jsonComments.comments || [];
           const chatBox = document.getElementById('liveChatBox');
-
           if (comments.length > 0) {
-            comments.slice().reverse().forEach(c => {
-              if (!seenCommentIds.has(c.event_id)) {
-                seenCommentIds.add(c.event_id);
-
-                const item = document.createElement('div');
-                item.className = "p-2.5 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-start justify-between gap-2 text-xs transition animate-fade-in";
-
-                if (c.event_type === 'gift') {
-                  item.className += " border-amber-500/40 bg-amber-950/20";
-                  item.innerHTML = `
-                    <div class="flex items-center space-x-2">
-                      <span class="text-base">🎁</span>
-                      <div>
-                        <span class="font-bold text-amber-300">${c.nickname}</span>
-                        <span class="text-slate-300"> menyawer Gift <strong>${c.gift_name}</strong></span>
-                      </div>
-                    </div>
-                    <span class="font-extrabold text-emerald-400 shrink-0">+Rp ${Number(c.gift_value_idr || 5000).toLocaleString()}</span>
-                  `;
-                } else {
-                  let badgeColor = "bg-slate-700 text-slate-300";
-                  let badgeText = "CASUAL";
-                  if (c.ml_intent === "INTENT_BUY") {
-                    badgeColor = "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-bold";
-                    badgeText = "🛍️ NIAT BELI";
-                  } else if (c.ml_intent === "QUESTION") {
-                    badgeColor = "bg-blue-500/20 text-blue-400 border border-blue-500/30";
-                    badgeText = "❓ TANYA";
-                  } else if (c.ml_intent === "COMPLAINT") {
-                    badgeColor = "bg-rose-500/20 text-rose-400 border border-rose-500/30 font-bold";
-                    badgeText = "⚠️ KOMPLAIN";
-                  }
-
-                  let etalaseBadge = c.extracted_etalase 
-                    ? `<span class="bg-pink-500/20 text-pink-300 px-1.5 py-0.5 rounded text-[10px] font-bold">#${c.extracted_etalase}</span>`
-                    : '';
-
-                  item.innerHTML = `
-                    <div class="space-y-1 flex-1">
-                      <div class="flex items-center space-x-2">
-                        <span class="font-bold text-white">${c.nickname}</span>
-                        ${etalaseBadge}
-                        <span class="text-[10px] px-1.5 py-0.5 rounded ${badgeColor}">${badgeText}</span>
-                      </div>
-                      <p class="text-slate-300">${c.comment_text || ''}</p>
-                    </div>
-                  `;
-                }
-
-                // Masukkan komentar ke paling atas
-                chatBox.insertBefore(item, chatBox.firstChild);
-
-                // Batasi maksimal 30 komentar di tampilan
-                while (chatBox.children.length > 30) {
-                  chatBox.removeChild(chatBox.lastChild);
-                }
-              }
-            });
+            enqueueIncomingComments(comments);
           } else {
-            // Tampilan saat belum ada komentar / Toko sedang tidak live
             const isOffline = (!jsonComments.is_real_live && !jsonComments.is_simulation_enabled);
             if (isOffline) {
               chatBox.innerHTML = `
@@ -751,7 +944,7 @@
                   </div>
                   <div>
                     <h4 class="text-xs font-bold text-white uppercase tracking-wider">Toko Sedang Tidak Live</h4>
-                    <p class="text-xs text-slate-300 mt-1">Akun <strong class="text-pink-400">${jsonComments.streamer || 'ini'}</strong> saat ini sedang tidak siaran di TikTok.</p>
+                    <p class="text-xs text-slate-300 mt-1">Akun <strong class="text-pink-400">${escapeHtml(jsonComments.streamer || 'ini')}</strong> saat ini sedang tidak siaran di TikTok.</p>
                   </div>
                   <div class="text-[11px] text-slate-400 bg-slate-800/90 px-3 py-1 rounded-lg border border-slate-700">
                     Menunggu siaran langsung dimulai...
@@ -767,108 +960,9 @@
           }
         }
 
-        // 3. Fetch Product Demand (Table + Bar Chart)
-        const resProd = await fetch('/api/v1/products/demand?limit=5', {
-          headers: { 'X-User-Role': 'viewer' }
-        });
-        if (resProd.ok) {
-          const jsonProd = await resProd.json();
-          if (jsonProd.session_id && currentActiveSessionId && jsonProd.session_id !== currentActiveSessionId) {
-            return;
-          }
-          const rows = jsonProd.leaderboard || [];
-          const tbody = document.getElementById('productTableBody');
+        if (resProd.ok) renderProductDemand(await resProd.json());
+        if (resGifts.ok) renderTopGifters(await resGifts.json());
 
-          if (rows.length > 0) {
-            tbody.innerHTML = '';
-            rows.forEach((p) => {
-              const tr = document.createElement('tr');
-              tr.className = 'hover:bg-slate-800/40 transition border-b border-slate-800/40';
-              tr.innerHTML = `
-                <td class="py-3 px-2 font-bold text-pink-400">#${p.etalase_no}</td>
-                <td class="py-3 px-2 font-medium text-white">${p.product_name}</td>
-                <td class="py-3 px-2 text-right text-slate-300">Rp ${Number(p.price_idr).toLocaleString()}</td>
-                <td class="py-3 px-2 text-center font-bold text-amber-400">${p.request_count}x</td>
-                <td class="py-3 px-2 text-center text-emerald-400 font-semibold">${p.high_intent_count}</td>
-              `;
-              tbody.appendChild(tr);
-            });
-
-            // Update Bar Chart
-            if (demandChartInstance) {
-              demandChartInstance.data.labels = rows.map(r => `#${r.etalase_no} ${r.product_name.length > 15 ? r.product_name.slice(0, 15) + '..' : r.product_name}`);
-              demandChartInstance.data.datasets[0].data = rows.map(r => r.request_count);
-              demandChartInstance.data.datasets[1].data = rows.map(r => r.high_intent_count);
-              demandChartInstance.update();
-            }
-
-            // Update Copilot Advice
-            const topProd = rows[0];
-            const isOffline = (!jsonProd.is_real_live && !jsonProd.is_simulation_enabled);
-            if (isOffline && rows.every(r => (r.request_count || 0) === 0)) {
-              document.getElementById('topEtalaseBadge').innerText = 'Status Siaran';
-              document.getElementById('topEtalaseName').innerText = 'Toko Sedang Offline';
-              document.getElementById('copilotAdvice').innerHTML = `
-                🔴 <strong>Toko sedang tidak live.</strong> Sistem TikPulse dalam posisi standby memantau siaran <strong>${jsonProd.streamer || ''}</strong>. 
-                Rekomendasi etalase akan otomatis memprioritaskan produk paling diminati seketika siaran langsung dimulai.
-              `;
-            } else if (topProd && topProd.request_count > 0) {
-              document.getElementById('topEtalaseBadge').innerText = `Etalase #${topProd.etalase_no}`;
-              document.getElementById('topEtalaseName').innerText = topProd.product_name;
-              document.getElementById('copilotAdvice').innerHTML = `
-                Host disarankan segera mempromosikan <strong>Etalase #${topProd.etalase_no} (${topProd.product_name})</strong>! 
-                Produk ini sedang mendominasi dengan <strong>${topProd.request_count} permintaan</strong> dan ${topProd.high_intent_count} calon pembeli siap checkout.
-              `;
-            } else {
-              document.getElementById('topEtalaseBadge').innerText = 'Katalog Siap';
-              document.getElementById('topEtalaseName').innerText = topProd ? topProd.product_name : 'Menunggu Siaran';
-              document.getElementById('copilotAdvice').innerHTML = `
-                Katalog produk toko telah tersinkronisasi. Rekomendasi promosi akan muncul otomatis setelah ada komentar penonton di siaran live.
-              `;
-            }
-          }
-        }
-
-        // 4. Fetch Top Gifters
-        const resGifts = await fetch('/api/v1/gifters/leaderboard?limit=3', {
-          headers: { 'X-User-Role': 'viewer' }
-        });
-        if (resGifts.ok) {
-          const jsonGifts = await resGifts.json();
-          const sultans = jsonGifts.top_sultans || [];
-          const divGifts = document.getElementById('giftersList');
-
-          if (sultans.length > 0) {
-            divGifts.innerHTML = '';
-            sultans.forEach((s, idx) => {
-              const medal = idx === 0 ? '🥇' : idx === 1 ? '🥈' : '🥉';
-              const item = document.createElement('div');
-              item.className = 'flex items-center justify-between p-2.5 rounded-xl bg-slate-800/50 border border-slate-700/50';
-              item.innerHTML = `
-                <div class="flex items-center space-x-2.5">
-                  <span class="text-base">${medal}</span>
-                  <div>
-                    <h4 class="text-xs font-bold text-white">${s.nickname}</h4>
-                    <span class="text-[10px] text-slate-400">${s.gift_count} kali sawer</span>
-                  </div>
-                </div>
-                <span class="text-xs font-extrabold text-emerald-400">Rp ${Number(s.total_gift_idr).toLocaleString()}</span>
-              `;
-              divGifts.appendChild(item);
-            });
-          } else {
-            divGifts.innerHTML = `
-              <div class="p-5 text-center text-xs text-slate-400 bg-slate-800/30 rounded-xl border border-slate-700/40">
-                <span>🎁 Belum ada saweran gift di sesi live ini.</span>
-              </div>
-            `;
-          }
-        }
-
-        // 5. Fetch Niche Benchmark & Batch ML Stats
-        const resBench = await fetch('/api/v1/benchmark/niche', {
-          headers: { 'X-User-Role': 'viewer' }
-        });
         if (resBench.ok) {
           const bJson = await resBench.json();
           const nb = bJson.niche_benchmark || {};
@@ -890,10 +984,10 @@
           const kws = nb.top_keywords || [];
           if (kws.length > 0) {
             kwContainer.innerHTML = kws.map(k =>
-              `<span class="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">#${k}</span>`
+              `<span class="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">#${escapeHtml(k)}</span>`
             ).join('');
           } else {
-            kwContainer.innerHTML = `<span class="text-[10px] text-slate-500">Belum ada arsip batch untuk niche ${bJson.niche}.</span>`;
+            kwContainer.innerHTML = `<span class="text-[10px] text-slate-500">Belum ada arsip batch untuk niche ${escapeHtml(bJson.niche)}.</span>`;
           }
 
           const totalSamples = ml.total_training_samples || 0;
@@ -1175,11 +1269,12 @@
       }
     }
 
-    // Inisialisasi saat halaman dibuka
+    // Inisialisasi saat halaman dibuka: SSE push instan + fallback sync 6s untuk benchmark/tabel
     window.addEventListener('DOMContentLoaded', () => {
       initCharts();
       refreshData();
-      setInterval(refreshData, 2500);
+      connectLiveSSE();
+      setInterval(refreshData, 6000);
     });
   </script>
 

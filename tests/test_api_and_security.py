@@ -181,5 +181,53 @@ def test_admin_api_key_enforcement_when_configured(monkeypatch):
     assert res_ok.status_code == 200
 
 
+def test_gift_delta_tracking_instant_rose():
+    """Gift 1-tap & combo masuk di detik ke-0 tanpa double-count saat streak selesai."""
+    import serving.app as app_mod
+    app_mod._reset_in_memory_session_state()
+    assert app_mod._compute_gift_delta("grp_rose_1", 1, repeat_end=False) == 1
+    assert app_mod._compute_gift_delta("grp_rose_1", 2, repeat_end=False) == 1
+    assert app_mod._compute_gift_delta("grp_rose_1", 3, repeat_end=False) == 1
+    assert app_mod._compute_gift_delta("grp_rose_1", 3, repeat_end=True) == 0
+
+
+def test_high_volume_ingestion_low_latency():
+    """Hot-path ingest_and_process_event harus non-blocking & cepat (< 15 ms/event)."""
+    import time
+    import serving.app as app_mod
+    app_mod._reset_in_memory_session_state()
+    app_mod._pending_silver_events.clear()
+    n = 100
+    t0 = time.perf_counter()
+    for i in range(n):
+        app_mod.ingest_and_process_event({
+            "event_id": f"lat_test_{time.time_ns()}_{i}",
+            "session_id": app_mod.active_session_id,
+            "streamer": app_mod.active_streamer,
+            "event_type": "comment",
+            "event_time": "2026-12-21T04:00:00Z",
+            "data": {"user_id": f"u_{i}", "nickname": f"User{i}", "comment_text": "Kak spill no 2 dong ready?"},
+        })
+    avg_ms = (time.perf_counter() - t0) * 1000.0 / n
+    app_mod._pending_silver_events.clear()
+    app_mod._reset_in_memory_session_state()
+    assert avg_ms < 15.0, f"Hot-path terlalu lambat: {avg_ms:.2f} ms/event"
+
+
+def test_safe_disconnect_handles_cancelled_error():
+    """Memastikan _safe_disconnect_tiktok_client menelan asyncio.CancelledError tanpa HTTP 500."""
+    import asyncio
+    import serving.app as app_mod
+
+    class _DummyClient:
+        _event_loop_task = None
+        def remove_all_listeners(self):
+            pass
+        async def disconnect(self, close_client=False):
+            raise asyncio.CancelledError()
+
+    asyncio.run(app_mod._safe_disconnect_tiktok_client(_DummyClient()))
+
+
 
 

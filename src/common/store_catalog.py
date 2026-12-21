@@ -309,18 +309,40 @@ def clean_store_title(streamer: str) -> str:
     words = [w.capitalize() for w in s.split() if w]
     return " ".join(words) if words else "Toko Pilihan"
 
+_STORE_CATALOG_CACHE: dict[tuple[str, str], pd.DataFrame] = {}
+_CATALOG_CACHE_VERSION: int = 0
+
+
+def get_catalog_cache_version() -> int:
+    """Mengembalikan versi cache katalog saat ini untuk sinkronisasi indeks prosesor."""
+    return _CATALOG_CACHE_VERSION
+
+
+def invalidate_catalog_cache() -> None:
+    """Membersihkan cache katalog in-memory setiap kali katalog kustom diubah."""
+    global _CATALOG_CACHE_VERSION
+    _STORE_CATALOG_CACHE.clear()
+    _CATALOG_CACHE_VERSION += 1
+
+
 def save_custom_store_catalog(streamer: str, products_list: list) -> bool:
     """Menyimpan katalog kustom toko ke penyimpanan JSON permanen."""
     clean = streamer.lower().replace("@", "").strip()
     filepath = os.path.join(CUSTOM_CATALOGS_DIR, f"{clean}_catalog.json")
     with open(filepath, "w", encoding="utf-8") as f:
         json.dump(products_list, f, indent=2, ensure_ascii=False)
+    invalidate_catalog_cache()
     return True
 
 def get_store_catalog(streamer: str, niche_override: str = None) -> pd.DataFrame:
     """Mengembalikan katalog produk toko (Kustom Toko > Manual Niche Override > Brand Resmi > Niche Catalog > Universal)."""
     clean = streamer.lower().replace("@", "").strip()
-    
+    norm_override = normalize_niche_key(niche_override)
+    cache_key = (clean, norm_override or "")
+    cached_df = _STORE_CATALOG_CACHE.get(cache_key)
+    if cached_df is not None:
+        return cached_df
+
     # 1. Cek apakah ada katalog kustom yang disimpan pengguna untuk toko ini
     custom_filepath = os.path.join(CUSTOM_CATALOGS_DIR, f"{clean}_catalog.json")
     if os.path.exists(custom_filepath):
@@ -338,12 +360,13 @@ def get_store_catalog(streamer: str, niche_override: str = None) -> pd.DataFrame
                     "stock": int(it.get("stock", 50)),
                     "keywords": str(it.get("keywords", str(it["product_name"]).lower()))
                 })
-            return pd.DataFrame(data)
+            df_out = pd.DataFrame(data)
+            _STORE_CATALOG_CACHE[cache_key] = df_out
+            return df_out
         except Exception as e:
             print(f"[CUSTOM CATALOG ERROR] {e}")
 
     # 2. Manual Niche Override jika dipilih pengguna
-    norm_override = normalize_niche_key(niche_override)
     if norm_override and norm_override in STORE_NICHES:
         rows = STORE_NICHES[norm_override]["products"]
         data = []
@@ -357,7 +380,9 @@ def get_store_catalog(streamer: str, niche_override: str = None) -> pd.DataFrame
                 "stock": r[4],
                 "keywords": r[5]
             })
-        return pd.DataFrame(data)
+        df_out = pd.DataFrame(data)
+        _STORE_CATALOG_CACHE[cache_key] = df_out
+        return df_out
 
     # 3. Cek apakah streamer cocok dengan brand spesifik resmi
     for brand_key, brand_data in BRAND_CATALOGS.items():
@@ -373,7 +398,9 @@ def get_store_catalog(streamer: str, niche_override: str = None) -> pd.DataFrame
                     "stock": r[4],
                     "keywords": r[5]
                 })
-            return pd.DataFrame(data)
+            df_out = pd.DataFrame(data)
+            _STORE_CATALOG_CACHE[cache_key] = df_out
+            return df_out
 
     # 4. Niche Fallback (Auto-detect / Smart hash)
     niche = detect_store_niche(streamer)
@@ -390,7 +417,9 @@ def get_store_catalog(streamer: str, niche_override: str = None) -> pd.DataFrame
                 "stock": r[4],
                 "keywords": r[5]
             })
-        return pd.DataFrame(data)
+        df_out = pd.DataFrame(data)
+        _STORE_CATALOG_CACHE[cache_key] = df_out
+        return df_out
 
     # 5. Universal Fallback
     title = clean_store_title(streamer)
@@ -417,7 +446,9 @@ def get_store_catalog(streamer: str, niche_override: str = None) -> pd.DataFrame
             "stock": it[3],
             "keywords": it[4]
         })
-    return pd.DataFrame(data)
+    df_out = pd.DataFrame(data)
+    _STORE_CATALOG_CACHE[cache_key] = df_out
+    return df_out
 
 def get_store_comments(streamer: str, niche_override: str = None) -> list[str]:
     """Mengembalikan daftar komentar simulasi yang sesuai jika dibutuhkan."""
