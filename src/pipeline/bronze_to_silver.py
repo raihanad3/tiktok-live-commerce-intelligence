@@ -314,11 +314,11 @@ class BronzeToSilverProcessor:
             except Exception:
                 pass
 
-    def classify_comment_intent(self, comment_text: str) -> tuple[str, float]:
-        """Hybrid Context Guard + ML single-pass inference agar chat singkat/slang akurat."""
+    def classify_comment_intent_with_tags(self, comment_text: str) -> tuple[str, float, list[str]]:
+        """Dual-Layer Hybrid Classifier: 1 primary intent + maks 2 tags (tags[0] == primary)."""
         text = (comment_text or "").strip()
         if not text:
-            return "CASUAL", 0.0
+            return "CASUAL", 0.0, ["CASUAL"]
 
         proba_map: dict[str, float] = {}
         ml_top = "CASUAL"
@@ -340,31 +340,51 @@ class BronzeToSilverProcessor:
                     ml_score = 0.85
                     proba_map[ml_top] = ml_score
             except Exception:
-                return "INFERENCE_ERROR", 0.0
+                return "INFERENCE_ERROR", 0.0, ["CASUAL"]
 
         has_comp = bool(_COMPLAINT_SIGNAL_RE.search(text))
         has_buy = bool(_BUY_SIGNAL_RE.search(text))
         has_q = bool(_QUESTION_SIGNAL_RE.search(text))
 
         if has_comp:
-            return "COMPLAINT", round(max(proba_map.get("COMPLAINT", 0.0), 0.88), 4)
-        if has_buy:
-            return "INTENT_BUY", round(max(proba_map.get("INTENT_BUY", 0.0), 0.85), 4)
-        if has_q:
+            primary, conf = "COMPLAINT", round(max(proba_map.get("COMPLAINT", 0.0), 0.88), 4)
+        elif has_buy:
+            primary, conf = "INTENT_BUY", round(max(proba_map.get("INTENT_BUY", 0.0), 0.85), 4)
+        elif has_q:
             if ml_top == "INTENT_BUY" and ml_score >= 0.78:
-                return "INTENT_BUY", round(ml_score, 4)
-            return "QUESTION", round(max(proba_map.get("QUESTION", 0.0), 0.82), 4)
-
-        if ml_top == "COMPLAINT":
+                primary, conf = "INTENT_BUY", round(ml_score, 4)
+            else:
+                primary, conf = "QUESTION", round(max(proba_map.get("QUESTION", 0.0), 0.82), 4)
+        elif ml_top == "COMPLAINT":
             comp_prob = proba_map.get("COMPLAINT", 0.0)
             if comp_prob >= 0.65 and (comp_prob - second_score) >= 0.15:
-                return "COMPLAINT", round(comp_prob, 4)
-            return "CASUAL", round(ml_score, 4)
+                primary, conf = "COMPLAINT", round(comp_prob, 4)
+            else:
+                primary, conf = "CASUAL", round(ml_score, 4)
+        elif ml_score < 0.45:
+            primary, conf = "CASUAL", round(ml_score, 4)
+        else:
+            primary, conf = ml_top, round(ml_score, 4)
 
-        if ml_score < 0.45:
-            return "CASUAL", round(ml_score, 4)
+        tags = [primary]
+        if primary == "COMPLAINT":
+            if has_buy or proba_map.get("INTENT_BUY", 0.0) >= 0.40:
+                tags.append("INTENT_BUY")
+            elif has_q or proba_map.get("QUESTION", 0.0) >= 0.40:
+                tags.append("QUESTION")
+        elif primary == "INTENT_BUY":
+            if has_q or proba_map.get("QUESTION", 0.0) >= 0.35:
+                tags.append("QUESTION")
+        elif primary == "QUESTION":
+            if has_buy or proba_map.get("INTENT_BUY", 0.0) >= 0.35:
+                tags.append("INTENT_BUY")
 
-        return ml_top, round(ml_score, 4)
+        return primary, conf, tags[:2]
+
+    def classify_comment_intent(self, comment_text: str) -> tuple[str, float]:
+        """Hybrid Context Guard + ML single-pass inference (mengembalikan primary_intent, score)."""
+        primary, conf, _ = self.classify_comment_intent_with_tags(comment_text)
+        return primary, conf
 
     def process_single_event(self, raw_event: dict, producer: KafkaProducer = None) -> dict:
         """Memproses 1 event mentah dari Bronze ke Silver dengan latensi rendah."""
@@ -392,6 +412,7 @@ class BronzeToSilverProcessor:
         extracted_etalase = None
         ml_intent = "UNKNOWN"
         ml_score = 0.0
+        intent_tags = ["CASUAL"]
 
         streamer = raw_event.get("streamer") or "@tokobaju"
         by_etalase, kw_list = self._get_cached_store_index(streamer)
@@ -400,8 +421,8 @@ class BronzeToSilverProcessor:
             comment_text = data.get("comment_text", "")
             extracted_etalase = self.extract_etalase_number(comment_text, keyword_index=kw_list)
 
-            # 4. ML Inference + Hybrid Context Guard (F-12)
-            ml_intent, ml_score = self.classify_comment_intent(comment_text)
+            # 4. ML Inference + Hybrid Context Guard (Dual-Layer: 1 primary + maks 2 tags)
+            ml_intent, ml_score, intent_tags = self.classify_comment_intent_with_tags(comment_text)
 
         # Konversi Gift Koin ke Rupiah
         gift_val_idr = 0
@@ -437,6 +458,7 @@ class BronzeToSilverProcessor:
             "matched_product_name": product_name,
             "matched_price_idr": price_idr,
             "ml_intent": ml_intent,
+            "intent_tags": intent_tags,
             "ml_confidence_score": ml_score,
             "gift_name": data.get("gift_name"),
             "gift_value_idr": gift_val_idr,

@@ -1,0 +1,193 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: tikpulse_alerts
+    folder: TikPulse
+    interval: 20s
+    rules:
+      - uid: tikpulse_batch_failed
+        title: BatchIngestionJobFailed
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: tikpulse_batch_job_last_status
+              intervalMs: 5000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: []
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [B]
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              expression: A
+              reducer: last
+              refId: B
+              type: reduce
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: [0.5]
+                    type: lt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              expression: B
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Alerting
+        for: 1m
+        annotations:
+          summary: "Batch Catalog Ingestion Job Gagal Dieksekusi"
+          description: "Job batch pembaruan katalog produk mengalami error pada eksekusi terakhir."
+          runbook_url: "docs/runbooks/batch_failure.md"
+        labels:
+          severity: critical
+          owner: data-engineering-team
+
+      - uid: tikpulse_stream_high_lag
+        title: StreamConsumerHighLag
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: tikpulse_stream_consumer_lag_messages
+              intervalMs: 5000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: []
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [B]
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              expression: A
+              reducer: last
+              refId: B
+              type: reduce
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: [100]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              expression: B
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Alerting
+        for: 30s
+        annotations:
+          summary: "Antrean Pesan Stream TikTok Mengalami High Lag"
+          description: "Buffer tertunda melebihi 100 pesan sebelum flush ke Silver Layer."
+          runbook_url: "docs/runbooks/stream_lag.md"
+        labels:
+          severity: warning
+          owner: stream-ops-team
+
+      - uid: tikpulse_core_service_down
+        title: CoreServiceDown
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: min(up{job=~"tikpulse_api|redpanda|prometheus"})
+              intervalMs: 5000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: []
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [B]
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              expression: A
+              reducer: last
+              refId: B
+              type: reduce
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: [0.5]
+                    type: lt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              expression: B
+              refId: C
+              type: threshold
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 15s
+        annotations:
+          summary: "Layanan Inti Platform Data Mati / Tidak Merespons"
+          description: "Salah satu layanan inti (tikpulse_api, redpanda, atau prometheus) gagal healthcheck."
+          runbook_url: "docs/runbooks/service_recovery.md"
+        labels:
+          severity: disaster
+          owner: platform-infra-team

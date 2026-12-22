@@ -1,0 +1,120 @@
+networks:
+  tikpulse_ha_network:
+    driver: bridge
+    name: tikpulse_ha_network
+
+volumes:
+  pg_master_data:
+    name: tikpulse_pg_master_data
+  pg_slave_data:
+    name: tikpulse_pg_slave_data
+
+services:
+  pg-master:
+    image: postgres:15-alpine
+    container_name: tikpulse_pg_master
+    environment:
+      POSTGRES_DB: tikpulse
+      POSTGRES_USER: tikpulse_admin
+      POSTGRES_PASSWORD: tikpulse_secure_password_2026
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=5
+      - -c
+      - max_replication_slots=5
+      - -c
+      - hot_standby=on
+      - -c
+      - listen_addresses=*
+    ports:
+      - "15432:5432"
+    volumes:
+      - pg_master_data:/var/lib/postgresql/data
+      - ./config/postgres-ha/master-init.sh:/docker-entrypoint-initdb.d/01-master-init.sh:ro
+    networks:
+      - tikpulse_ha_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tikpulse_admin -d tikpulse"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  pg-slave:
+    image: postgres:15-alpine
+    container_name: tikpulse_pg_slave
+    environment:
+      POSTGRES_DB: tikpulse
+      POSTGRES_USER: tikpulse_admin
+      POSTGRES_PASSWORD: tikpulse_secure_password_2026
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PGDATA: /var/lib/postgresql/data
+    ports:
+      - "15433:5432"
+    volumes:
+      - pg_slave_data:/var/lib/postgresql/data
+      - ./config/postgres-ha/slave-entrypoint.sh:/usr/local/bin/slave-entrypoint.sh:ro
+    entrypoint: ["/bin/bash", "/usr/local/bin/slave-entrypoint.sh"]
+    depends_on:
+      pg-master:
+        condition: service_healthy
+    networks:
+      - tikpulse_ha_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tikpulse_admin -d tikpulse"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  pg-failover-monitor:
+    image: postgres:15-alpine
+    container_name: tikpulse_pg_failover
+    depends_on:
+      - pg-master
+      - pg-slave
+    networks:
+      - tikpulse_ha_network
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        FAIL_COUNT=0
+        echo "[FAILOVER MONITOR] Aktif memantau pg-master..."
+        while true; do
+          if pg_isready -h pg-master -p 5432 -U tikpulse_admin >/dev/null 2>&1; then
+            FAIL_COUNT=0
+          else
+            FAIL_COUNT=$$((FAIL_COUNT + 1))
+            echo "[FAILOVER MONITOR] pg-master tidak merespons ($$FAIL_COUNT/3)"
+            if [ "$$FAIL_COUNT" -ge 3 ]; then
+              IS_REC=$$(psql -h pg-slave -p 5432 -U tikpulse_admin -d tikpulse -tAc "SELECT pg_is_in_recovery();" 2>/dev/null || echo "")
+              if [ "$$IS_REC" = "t" ]; then
+                echo "[AUTO FAILOVER] Mempromosikan pg-slave menjadi Master baru!"
+                psql -h pg-slave -p 5432 -U tikpulse_admin -d tikpulse -c "SELECT pg_promote(true);"
+              fi
+            fi
+          fi
+          sleep 2
+        done
+    restart: unless-stopped
+
+  haproxy:
+    image: haproxy:2.9-alpine
+    container_name: tikpulse_haproxy
+    ports:
+      - "5433:5433"
+      - "5434:5434"
+      - "8404:8404"
+    volumes:
+      - ./config/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      - pg-master
+      - pg-slave
+    networks:
+      - tikpulse_ha_network
+    restart: unless-stopped

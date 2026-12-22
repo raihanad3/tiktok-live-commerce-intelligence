@@ -141,3 +141,10 @@ def test_intent_classification_real_live_cases(processor):
         intent, score = processor.classify_comment_intent(text)
         assert intent == expected, f"'{text}' -> {intent} (score={score}), expected {expected}"
 
+
+def test_dual_layer_multi_tag_primary_first(processor):
+    """Komentar campuran menghasilkan maks 2 tag dengan tags[0] == primary intent."""
+    primary, _, tags = processor.classify_comment_intent_with_tags("Aku mau beli tapi harganya berapa kak?")
+    assert primary == "INTENT_BUY"
+    assert tags == ["INTENT_BUY", "QUESTION"]
+

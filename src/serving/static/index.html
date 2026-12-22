@@ -627,18 +627,19 @@
           <span class="font-extrabold text-emerald-400 shrink-0">+Rp ${Number(c.gift_value_idr || 5000).toLocaleString()}</span>
         `;
       } else {
-        let badgeColor = "bg-slate-700 text-slate-300";
-        let badgeText = "CASUAL";
-        if (c.ml_intent === "INTENT_BUY") {
-          badgeColor = "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-bold";
-          badgeText = "🛍️ NIAT BELI";
-        } else if (c.ml_intent === "QUESTION") {
-          badgeColor = "bg-blue-500/20 text-blue-400 border border-blue-500/30";
-          badgeText = "❓ TANYA";
-        } else if (c.ml_intent === "COMPLAINT") {
-          badgeColor = "bg-rose-500/20 text-rose-400 border border-rose-500/30 font-bold";
-          badgeText = "⚠️ KOMPLAIN";
-        }
+        const tagMeta = {
+          INTENT_BUY: { cls: "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-bold", text: "🛍️ NIAT BELI" },
+          QUESTION: { cls: "bg-blue-500/20 text-blue-400 border border-blue-500/30", text: "❓ TANYA" },
+          COMPLAINT: { cls: "bg-rose-500/20 text-rose-400 border border-rose-500/30 font-bold", text: "⚠️ KOMPLAIN" },
+          CASUAL: { cls: "bg-slate-700 text-slate-300", text: "CASUAL" },
+        };
+        const rawTags = (Array.isArray(c.intent_tags) && c.intent_tags.length > 0)
+          ? c.intent_tags.slice(0, 2)
+          : [c.ml_intent || "CASUAL"];
+        const intentBadgesHtml = rawTags.map(t => {
+          const m = tagMeta[t] || tagMeta.CASUAL;
+          return `<span class="text-[10px] px-1.5 py-0.5 rounded ${m.cls}">${m.text}</span>`;
+        }).join('');
 
         const etalaseBadge = c.extracted_etalase
           ? `<span class="bg-pink-500/20 text-pink-300 px-1.5 py-0.5 rounded text-[10px] font-bold">#${escapeHtml(c.extracted_etalase)}</span>`
@@ -646,10 +647,10 @@
 
         item.innerHTML = `
           <div class="space-y-1 flex-1">
-            <div class="flex items-center space-x-2">
+            <div class="flex items-center flex-wrap gap-1.5">
               <span class="font-bold text-white">${escapeHtml(c.nickname)}</span>
               ${etalaseBadge}
-              <span class="text-[10px] px-1.5 py-0.5 rounded ${badgeColor}">${badgeText}</span>
+              ${intentBadgesHtml}
             </div>
             <p class="text-slate-300">${escapeHtml(c.comment_text)}</p>
           </div>

@@ -1274,6 +1274,7 @@ class PredictionRequest(BaseModel):
 class PredictionResponse(BaseModel):
     comment_text: str
     predicted_intent: str
+    intent_tags: List[str] = Field(default_factory=list)
     confidence_score: float
     model_version: str
     predicted_at: str
@@ -1288,7 +1289,7 @@ def predict_comment_intent(req: PredictionRequest, role: str = Header("viewer"))
         raise HTTPException(status_code=400, detail="Teks komentar tidak boleh kosong.")
 
     try:
-        intent, score = processor.classify_comment_intent(req.comment_text)
+        intent, score, tags = processor.classify_comment_intent_with_tags(req.comment_text)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Gagal melakukan inferensi: {str(e)}")
 
@@ -1296,8 +1297,9 @@ def predict_comment_intent(req: PredictionRequest, role: str = Header("viewer"))
     return PredictionResponse(
         comment_text=req.comment_text,
         predicted_intent=intent,
+        intent_tags=tags,
         confidence_score=round(float(score), 4),
-        model_version="v2.0-hybrid-wordchar",
+        model_version="v2.1-dual-layer-wordchar",
         predicted_at=now_iso
     )
 

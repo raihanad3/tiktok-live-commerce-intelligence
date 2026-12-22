@@ -229,5 +229,18 @@ def test_safe_disconnect_handles_cancelled_error():
     asyncio.run(app_mod._safe_disconnect_tiktok_client(_DummyClient()))
 
 
+def test_ml_predict_dual_layer_tags():
+    """Endpoint /api/v1/ml/predict mengembalikan primary intent + maks 2 intent_tags."""
+    res = client.post(
+        "/api/v1/ml/predict",
+        json={"comment_text": "Aku mau beli tapi harganya berapa kak?"},
+        headers={"role": "viewer"},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["predicted_intent"] == "INTENT_BUY"
+    assert data["intent_tags"] == ["INTENT_BUY", "QUESTION"]
+
+
 
 

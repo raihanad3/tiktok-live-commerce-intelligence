@@ -17,5 +17,5 @@ scrape_configs:
 
   - job_name: 'tikpulse_api'
     static_configs:
-      - targets: ['host.docker.internal:8000']
+      - targets: ['host.docker.internal:8001']
     scrape_interval: 3s
